@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/dts-v1/;
+/include/ "rk3588.dtsi"
+
+/ {
+	model = "Fyde Innovations Fydetab Duo";
+	compatible = "fyde,fydetab-duo", "rockchip,rk3588s", "rockchip,rk3588";
+
+	// Verified live UEFI memory map on Fydetab Duo (uefi-fydetabduo v3/v4):
+	//   - Lower bank: 2657 MiB contiguous conventional RAM at 0x40000000..0xE6189000
+	//   - Upper bank: 4096 MiB contiguous conventional RAM at 0x100000000..0x200000000
+	// Primary managed window owns 3.875 GiB (0xF8000000) in the upper 4 GiB run.
+	// macOS 27.3 also adopts the lower bank (~2.59 GiB) via window-outside-memory-adoption.patch
+	// while preserving 0x62000000..0x62200000 via owned_memory_outside_reserved for 32-bit DMA
+	// (OHCI at 0x62000000 and DW-MSHC IDMAC at 0x62100000).
+	memory@100000000 {
+		device_type = "memory";
+		reg = <1 0x00000000 0 0xF8000000>;
+	};
+};
+
+// UART2 at 0xfeb50000 (1.5 Mbaud, internal test pads).
+&uart2 { status = "okay"; };
+
+// HARD SAFETY REDLINE: Internal 256 GiB eMMC (0xfe2e0000) is STRICTLY DISABLED so stock
+// FydeOS cannot be modified or damaged while running macOS 27.3 from removable microSD.
+&emmc { status = "disabled"; };
+
+/ {
+	soc {
+		// Removable microSD slot (Synopsys DesignWare MSHC v2.70a at 0xfe2c0000).
+		// SPI 203: NEVER add an `interrupts` property (ADT interrupt-parent without
+		// AAPL,phandle causes an IOKit NULL dereference).
+		sdmmc: mmc@fe2c0000 {
+			compatible = "rockchip,rk3588-dw-mshc";
+			unixnu,adt-name = "sdmmc";
+			reg = <0 0xfe2c0000 0 0x4000>;
+			status = "okay";
+		};
+
+		// AP6275P (BCM43752A2) on PCIe2x1l2 (segment 4). Fixed physical apertures;
+		// no reg or interrupts properties.
+		wlan {
+			compatible = "brcm,bcm4329-fmac";
+			device_type = "wlan";
+			unixnu,adt-name = "wlan";
+		};
+	};
+};

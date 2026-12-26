@@ -1,0 +1,178 @@
+schema_version = 2
+
+[board]
+name = "fydetabduo"
+soc = "RK3588"
+description = "Fyde Innovations Fydetab Duo (Rockchip RK3588S) — macOS 27.3 (26C5035r)"
+kit = "fydetabduo"
+soc_source = "rk3588"
+os_profile = "macos-27.3-26C5035r"
+
+[package]
+unixnu = "../refs/UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "fydetabduo_macos_defconfig"
+
+# Samsung 256 GiB microSD dual-boot layout (zero-brick: internal eMMC disabled; iPadOS Part 3 untouched!):
+#   LBA 64..2047             : Rockchip SPL idblock.bin
+#   Part 1 'uboot'           : LBA 2048..18431           (8 MiB, uefi-fydetabduo FIT + NV store)
+#   Part 2 'ESP'             : LBA 20480..544767         (256 MiB FAT32, UniXNU payload & unixnu.toml)
+#   Part 3 'userdata'        : LBA 544768..134762495     (64 GiB, existing iPadOS 17.7.11 — UNTOUCHED)
+#   Part 4 'fydelog'         : LBA 134762496..135811071  (512 MiB, FYDELOG2 persistent kernel ring log)
+#   Part 5 'macos_userdata'  : LBA 136314880..346030079  (100 GiB, 1 MiB aligned: SHNGROOT OS+SystemOS+App + 64 GiB Data)
+[userdata]
+first_lba = 136314880
+last_lba = 346030079
+lba_bytes = 512
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS" },
+  { name = "App", component = "Cryptex1,AppOS" },
+]
+
+[kernel]
+defconfig = "fydetabduo_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/rk3588.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/pre-os-series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "device:scripts/build-fydetab-armcpu.py",
+  "build-libpthread-kernel.py",
+  "device:scripts/build-fydetab-sdmmc.py",
+  "device:scripts/build-fydetab-swpac.py",
+  "device:scripts/build-fydetab-peripherals.py",
+  "device:scripts/build-fydetab-display.py",
+]
+
+[kernel.embedded_components]
+ArmCpu = "device:scripts/build-fydetab-armcpu.py"
+RamBlock = "device:scripts/build-fydetab-sdmmc.py"
+SoftwareAES = "device:scripts/build-fydetab-display.py"
+ShengHidInput = "device:scripts/build-fydetab-display.py"
+AppleKeyStoreState = "device:scripts/build-fydetab-display.py"
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "XnuPrelink",
+  "DarwinBoot",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "SoftwareAES",
+  "AppleKeyStoreState",
+  "ShengHidInput",
+]
+
+[device_tree]
+source = "device:dts/fydetabduo.dts"
+include_dirs = ["soc:dts"]
+
+[payload]
+volume = "FYDEMAC"
+size_mib = 256
+loader = "firmware"
+title = "UniXNU Fydetab Duo — macOS 27.3"
+dram_size = "0xF8000000"
+panic_screen = false
+pmgr_symbol = ""
+
+# Kept well below DarwinBoot's 1000-byte command line limit so install/safe-mode variants fit.
+kernel_args = [
+  "-v",
+  "serial=3",
+  "vc-text=1",
+  "debug=0x144",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=1",
+  "apfs-boot-shim=1",
+  "acm_fastsim=1",
+  "sw-pac=canonical",
+  "sw-pac-rewrite=1",
+  "sw-pac-cs-relax=1",
+  "cs-lazy=1",
+  "arm64_maxoffset=0x7ffe000000",
+  "boot-payload-release=1",
+  "sdmmc=4",
+  "sdmmc-gpt-part=macos_userdata",
+  "native-ufs-root=1",
+  "native-ufs-root-noverify=1",
+  "sheng-data-persist=2",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "cpumask=31",
+  "sched-slowcpus=240",
+  "wdt-kick=1800",
+  "offline-mobile-graphics-load=1",
+  "offline-legacy-register=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-key-events=1",
+  "offline-hid-input=1",
+  "aks=1",
+  "aks-sls=3",
+  "aks-data-identity=2",
+  "aks-keybag=1",
+  "vsync=60",
+  "vsync-fixed=1",
+  "ca-fb-8bit=1",
+  "fydetab-usb=5",
+  "rk3588-dvfs=6",
+  "rk3588-dvfs-boost-ms=600",
+  "rk3588-gpu=0",
+]
+
+# 26C5035r QuartzCore 8-bit BGRX scanout fixup (dyld_shared_cache_arm64e.03) — prevents 'b3a8'/XR10 fallback on 8-bit VOP2/GOP.
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,13000014"]
+
+[payload.install]
+title = "Initialize macOS Data and boot"
+confirm = "Erase macOS Data on macos_userdata and initialize from seed? (iPadOS userdata is untouched)"
+confirm_titles = ["Initialize macOS Data and boot"]
+confirm_args = ["data-reset=1"]
+
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+owned_memory_size = "0xF8000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+# Preserve 0x62000000..0x62200000 in the lower bank for 32-bit DMA (OHCI 0x62000000 + SDMMC IDMAC 0x62100000)
+owned_memory_outside_reserved = ["0x62000000:0x200000"]
+loader_inputs = true
+packed_data_ramdisk = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+macos_identity = true
+
+[payload.runtime]
+enabled = false
+
+[adt]
+
+[adt.defaults]
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+"kern.maxvnodes" = 49152
+
+[adt.product]
+
+[adt.product.string]
+model = "fyde,fydetab-duo"
+
+[adt.product.u32]
+"artwork-device-subtype" = 0
+"has-round-cornered-mac-display" = 0
+"oled-display" = 0
+"partially-occluded-display" = 0
