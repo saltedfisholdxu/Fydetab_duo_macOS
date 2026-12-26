@@ -236,12 +236,27 @@ elif mode == "dualboot":
             toml_path = os.path.join(mnt, "EFI", "UniXNU", "unixnu.toml")
             existing = open(toml_path, "r", encoding="utf-8").read() if os.path.exists(toml_path) else ""
             with urllib.request.urlopen(f"{base_url}/dualboot-macos27/dualboot-entries.toml", timeout=30) as resp:
-                snippet = resp.read().decode("utf-8")
-            marker = "# --- Added by Fydetab Duo macOS 27.3 Dual-Boot"
-            if marker in existing:
-                existing = existing[: existing.index(marker)].rstrip() + "\n"
+                snippet = resp.read().decode("utf-8").strip() + "\n"
+            # Strip any previous macOS dual-boot block cleanly (idempotent re-flash)
+            b_mark = "# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---"
+            e_mark = "# --- END Fydetab Duo macOS 27.3 Dual-Boot ---"
+            if b_mark in existing and e_mark in existing:
+                s_idx = existing.index(b_mark)
+                e_idx = existing.index(e_mark) + len(e_mark)
+                existing = (existing[:s_idx].rstrip() + "\n\n" + existing[e_idx:].lstrip()).strip() + "\n"
+            else:
+                old_mark = "# --- Added by Fydetab Duo macOS 27.3 Dual-Boot"
+                if old_mark in existing:
+                    existing = existing[: existing.index(old_mark)].rstrip() + "\n"
+            # Insert macOS entries cleanly right before Restart/Power off action entries if present
+            import re
+            m_action = re.search(r'(?m)^\[\[entry\]\]\s*\nid\s*=\s*"(reset|shutdown)"', existing)
+            if m_action:
+                merged = existing[: m_action.start()].rstrip() + "\n\n" + snippet + "\n" + existing[m_action.start() :]
+            else:
+                merged = existing.rstrip() + "\n\n" + snippet
             with open(toml_path, "w", encoding="utf-8") as out:
-                out.write(existing.rstrip() + "\n" + snippet)
+                out.write(merged)
             subprocess.run(["sync"], check=True)
             print("DONE: Dual-boot Payloads-macos27 + unixnu.toml entries installed! iPadOS remains default.", flush=True)
         finally:

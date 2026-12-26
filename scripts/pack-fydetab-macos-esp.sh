@@ -96,42 +96,50 @@ def replace_arg(line: str, key: str, val: str) -> str:
 safe_args = replace_arg(replace_arg(base_args, "smp", "0"), "cpumask", "1")
 init_args = base_args + " data-reset=1"
 
-new_toml = f'''default = "macos-gui"
+new_toml = f'''version = 1
+[boot]
 timeout = 8
-
+default = "macos-gui"
+[kits]
+autoload = false
 [[entry]]
 id = "macos-gui"
-title = "UniXNU Fydetab Duo — macOS 27.3 (SW-PAC)"
-type = "darwin"
+title = "macOS 27.3 (SW-PAC)"
+type = "xnu"
 path = "Payloads/kernel.macho"
-adt = "Payloads/kernel.macho.adt"
-trustcache = "Payloads/kernel.macho.trustcache"
 initrd = "Payloads/scratch-data.img"
-gpuaddon = "Payloads/kernel.macho.gpuaddon"
 args = "{base_args}"
 
 [[entry]]
 id = "macos-safe-1cpu"
-title = "macOS 27.3 Safe Diagnostic (1 CPU, verbose)"
-type = "darwin"
+title = "macOS 27.3 (1 CPU Safe)"
+type = "xnu"
 path = "Payloads/kernel.macho"
-adt = "Payloads/kernel.macho.adt"
-trustcache = "Payloads/kernel.macho.trustcache"
 initrd = "Payloads/scratch-data.img"
-gpuaddon = "Payloads/kernel.macho.gpuaddon"
 args = "{safe_args}"
 
 [[entry]]
 id = "macos-init-data"
-title = "Initialize macOS Data and boot (resets macos_userdata Data only)"
-type = "darwin"
+title = "macOS 27.3 (Reset Data)"
+confirm = "Erase macOS Data on macos_userdata and re-seed? (iPadOS is untouched)"
+confirm_titles = ["Reset macOS Data and boot"]
+confirm_args = ["data-reset=1"]
+type = "xnu"
 path = "Payloads/kernel.macho"
-adt = "Payloads/kernel.macho.adt"
-trustcache = "Payloads/kernel.macho.trustcache"
 initrd = "Payloads/scratch-data.img"
-gpuaddon = "Payloads/kernel.macho.gpuaddon"
-confirm = "Erase macOS Data on macos_userdata and initialize from seed? (iPadOS userdata is untouched)"
-args = "{init_args}"
+args = "{base_args}"
+
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"
 '''
 
 with tempfile.TemporaryDirectory() as td:
@@ -144,29 +152,34 @@ for fname in ("kernel.macho", "kernel.macho.adt", "kernel.macho.trustcache", "ke
     mtool("mcopy", "-o", "-i", payload_img, f"::/EFI/UniXNU/Payloads/{fname}", str(dual_dir / "Payloads-macos27" / fname))
 
 dual_snippet = f'''
-# --- Added by Fydetab Duo macOS 27.3 Dual-Boot (iPadOS entries above remain default) ---
+# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---
 [[entry]]
 id = "macos-gui"
-title = "macOS 27.3 (26C5035r, SW-PAC on macos_userdata)"
-type = "darwin"
+title = "macOS 27.3 (SW-PAC)"
+type = "xnu"
 path = "Payloads-macos27/kernel.macho"
-adt = "Payloads-macos27/kernel.macho.adt"
-trustcache = "Payloads-macos27/kernel.macho.trustcache"
 initrd = "Payloads-macos27/scratch-data.img"
-gpuaddon = "Payloads-macos27/kernel.macho.gpuaddon"
 args = "{base_args}"
 
 [[entry]]
-id = "macos-init-data"
-title = "macOS 27.3 — Initialize macOS Data (iPadOS untouched)"
-type = "darwin"
+id = "macos-safe-1cpu"
+title = "macOS 27.3 (1 CPU Safe)"
+type = "xnu"
 path = "Payloads-macos27/kernel.macho"
-adt = "Payloads-macos27/kernel.macho.adt"
-trustcache = "Payloads-macos27/kernel.macho.trustcache"
 initrd = "Payloads-macos27/scratch-data.img"
-gpuaddon = "Payloads-macos27/kernel.macho.gpuaddon"
-confirm = "Erase macOS Data on macos_userdata and initialize from seed? (iPadOS userdata is untouched)"
-args = "{init_args}"
+args = "{safe_args}"
+
+[[entry]]
+id = "macos-init-data"
+title = "macOS 27.3 (Reset Data)"
+confirm = "Erase macOS Data on macos_userdata and re-seed? (iPadOS is untouched)"
+confirm_titles = ["Reset macOS Data and boot"]
+confirm_args = ["data-reset=1"]
+type = "xnu"
+path = "Payloads-macos27/kernel.macho"
+initrd = "Payloads-macos27/scratch-data.img"
+args = "{base_args}"
+# --- END Fydetab Duo macOS 27.3 Dual-Boot ---
 '''
 (dual_dir / "dualboot-entries.toml").write_text(dual_snippet)
 print("  Wrote standalone unixnu.toml and dual-boot overlay:", dual_dir)
@@ -241,14 +254,25 @@ with tempfile.TemporaryDirectory() as td:
             raise SystemExit(f"FATAL [Gate 3]: missing required ADT token {tok!r}")
 print("  [PASS Gate 3] kernel.macho.adt verified (fyde,fydetab-duo, PackedRAMDisk, vmm-present, lower-bank RAM adoption)")
 
-# Gate 4: unixnu.toml cmdline < 1000B and required macOS 27.3 flags
+# Gate 4: unixnu.toml schema (version=1, [boot], type="xnu", ASCII titles, cmdline < 1000B)
 toml_text = mtool("mtype", "-i", payload_img, "::/EFI/UniXNU/unixnu.toml").stdout.decode("utf-8")
+if not re.search(r'(?m)^version\s*=\s*1\s*$', toml_text):
+    raise SystemExit("FATAL [Gate 4]: unixnu.toml missing 'version = 1'")
+if not re.search(r'(?m)^\[boot\]\s*$', toml_text):
+    raise SystemExit("FATAL [Gate 4]: unixnu.toml missing '[boot]' table")
+if any(ord(ch) >= 0x80 for ch in toml_text):
+    raise SystemExit("FATAL [Gate 4]: unixnu.toml contains non-ASCII characters (UniXNUAsciiToUnicode requires ASCII)")
 blocks = re.split(r"(?m)^(?=\[\[entry\]\])", toml_text)[1:]
 max_len = 0
 ids = []
 for b in blocks:
     eid = re.search(r'(?m)^id\s*=\s*"([^"]+)"', b).group(1)
+    etype = re.search(r'(?m)^type\s*=\s*"([^"]+)"', b).group(1)
     ids.append(eid)
+    if etype == "action":
+        continue
+    if etype != "xnu":
+        raise SystemExit(f"FATAL [Gate 4]: entry {eid} has invalid type {etype!r} (expected 'xnu')")
     args = re.search(r'(?m)^args\s*=\s*"([^"]+)"', b).group(1)
     n = len(args.encode("utf-8"))
     max_len = max(max_len, n)
@@ -257,7 +281,7 @@ for b in blocks:
     for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "apfs-boot-shim=1", "acm_fastsim=1"):
         if req_arg not in args:
             raise SystemExit(f"FATAL [Gate 4]: entry {eid} missing required boot-arg {req_arg!r}")
-print(f"  [PASS Gate 4] unixnu.toml verified: entries={ids}, max_args={max_len}/999 bytes")
+print(f"  [PASS Gate 4] unixnu.toml verified (version=1, [boot], type=xnu, ASCII): entries={ids}, max_args={max_len}/999 bytes")
 print(f"  [MACOS ESP SHA256] {sha256(payload_img)}")
 PY
 
