@@ -1,0 +1,158 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 3630393..e0e852f 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -90,6 +90,25 @@
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) */
+ .endmacro
+ 
++#if defined(BCM2837)
++/*
++ * rk3588: per-core boot breadcrumbs (128 bytes per core, indexed by MPIDR Aff1).
++ */
++.macro RK3588_TRACE_LINE
++	mrs		x16, MPIDR_EL1
++	ubfx	x16, x16, #8, #3
++	adrp	x17, EXT(rk3588_smp_trace)@page
++	add		x17, x17, EXT(rk3588_smp_trace)@pageoff
++	add		x16, x17, x16, lsl #7
++.endmacro
++
++.macro RK3588_TRACE_STAGE
++	mov		w17, #$0
++	str		w17, [x16]
++	dsb		sy
++.endmacro
++#endif /* defined(BCM2837) */
++
+ /*
+  * Checks the reset handler for global and CPU-specific reset-assist functions,
+  * then jumps to the reset handler with boot args and cpu data. This is copied
+@@ -127,6 +146,68 @@ LEXT(LowResetVectorBase)
+ 	.align	7
+ 	.globl EXT(reset_vector)
+ LEXT(reset_vector)
++#if defined(BCM2837)
++	/*
++	 * rk3588: PSCI CPU_ON enters secondary cores at EL2 on RK3588; drop to EL1
++	 * before XNU touches EL1 system registers.
++	 */
++	RK3588_TRACE_LINE
++	mrs		x17, CurrentEL
++	str		x17, [x16, #8]
++	mrs		x17, MPIDR_EL1
++	str		x17, [x16, #16]
++	RK3588_TRACE_STAGE 1
++	mrs		x17, CurrentEL
++	cmp		x17, #(2 << 2)
++	b.ne	Lrk3588_at_el1
++	mov		x17, #(1 << 31)						// HCR_EL2: EL1 is AArch64, every other bit clear
++	msr		HCR_EL2, x17
++	mrs		x17, CNTHCTL_EL2					// EL1 may use the physical counter and timer
++	orr		x17, x17, #3
++	msr		CNTHCTL_EL2, x17
++	msr		CNTVOFF_EL2, xzr
++	mrs		x17, ID_AA64PFR0_EL1				// GICv3 system register interface for EL1
++	ubfx	x17, x17, #24, #4
++	cbz		x17, Lrk3588_no_gic_sre
++	mrs		x17, S3_4_C12_C9_5					// ICC_SRE_EL2 |= Enable | SRE
++	orr		x17, x17, #(1 << 0)
++	orr		x17, x17, #(1 << 3)
++	msr		S3_4_C12_C9_5, x17
++	isb
++Lrk3588_no_gic_sre:
++	mov		x17, #0x33ff						// CPTR_EL2: no FP/SIMD traps
++	msr		CPTR_EL2, x17
++	mrs		x17, MIDR_EL1						// EL1 sees real MIDR/MPIDR
++	msr		VPIDR_EL2, x17
++	mrs		x17, MPIDR_EL1
++	msr		VMPIDR_EL2, x17
++	mov		x17, xzr							// MDCR_EL2: no debug/PMU traps
++	mrs		x16, ID_AA64DFR0_EL1
++	ubfx	x16, x16, #8, #4					// PMUVer
++	cbz		x16, Lrk3588_no_pmu
++	cmp		x16, #0xf
++	b.eq	Lrk3588_no_pmu
++	mrs		x17, PMCR_EL0
++	ubfx	x17, x17, #11, #5					// PMCR_EL0.N
++Lrk3588_no_pmu:
++	msr		MDCR_EL2, x17
++	mov		x17, #0x0800						// SCTLR_EL1: MMU/caches off, RES1 bits set
++	movk	x17, #0x30d0, lsl #16
++	msr		SCTLR_EL1, x17
++	mov		x17, #0x3c5							// SPSR_EL2: EL1h with DAIF masked
++	msr		SPSR_EL2, x17
++	adr		x17, Lrk3588_at_el1
++	msr		ELR_EL2, x17
++	isb
++	eret
++	dsb		nsh
++	isb
++Lrk3588_at_el1:
++	RK3588_TRACE_LINE
++	mrs		x17, CurrentEL
++	str		x17, [x16, #24]
++	RK3588_TRACE_STAGE 2
++#endif /* defined(BCM2837) */
+ 	// Preserve x0 for start_first_cpu, if called
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+@@ -180,6 +261,12 @@ Lfound_cpu_data_entry:
+ 	add		x20, x20, EXT(const_boot_args)@pageoff
+ 	ldr		x0, [x21, CPU_RESET_HANDLER]		// Call CPU reset handler
+ 	cbz		x0, Lskip_cpu_reset_handler
++#if defined(BCM2837)
++	RK3588_TRACE_LINE
++	str		x21, [x16, #32]
++	str		x0, [x16, #40]
++	RK3588_TRACE_STAGE 3
++#endif
+ 
+ 	// Validate that our handler is one of the two expected handlers
+ 	adrp	x2, EXT(resume_idle_cpu)@page
+@@ -223,6 +310,12 @@ LEXT(SleepToken)
+ 	.globl  EXT(ResetHandlerData)
+ LEXT(ResetHandlerData)
+ 	.space  (rhdSize_NUM),0		// (filled with 0s)
++#if defined(BCM2837)
++	.align	6
++	.globl  EXT(rk3588_smp_trace)
++LEXT(rk3588_smp_trace)
++	.space  (8 * 128),0
++#endif
+ 	.text
+ 
+ 
+@@ -310,6 +403,10 @@ LEXT(start_cpu)
+ 
+ 	.align 2
+ start_cpu:
++#if defined(BCM2837)
++	RK3588_TRACE_LINE
++	RK3588_TRACE_STAGE 4
++#endif
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ 	// This is done right away in reset vector for pre-KTRR devices
+ 	// Set low reset vector now that we are in the KTRR-free zone
+@@ -768,6 +865,21 @@ common_start:
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++#if defined(BCM2837)
++	cbz		x21, Lrk3588_no_trace5
++	RK3588_TRACE_LINE
++	mrs		x17, SCTLR_EL1
++	str		x17, [x16, #48]
++	mrs		x17, TTBR1_EL1
++	str		x17, [x16, #56]
++	mrs		x17, TCR_EL1
++	str		x17, [x16, #64]
++	mrs		x17, TTBR0_EL1
++	str		x17, [x16, #72]
++	RK3588_TRACE_STAGE 5
++Lrk3588_no_trace5:
++#endif
++
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0

@@ -1,0 +1,181 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 9ba2b97..4c65aa3 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -335,6 +335,132 @@ IOPlatformExpert::getPhysicalRangeAllocator(void)
+ 
+ int (*PE_halt_restart)(unsigned int type) = NULL;
+ 
++#if defined(__arm64__)
++#include <pexpert/device_tree.h>
++
++extern "C" void fydetab_klog_flush_now(void) __attribute__((weak_import));
++extern "C" void fydetab_backlight_off(void) __attribute__((weak_import));
++extern "C" int fydetab_rk806_raw_rw(int write, uint8_t reg, uint8_t *value) __attribute__((weak_import));
++extern "C" void fydetab_pmic_pwrctrl1_high(void) __attribute__((weak_import));
++extern "C" int rk3588_rk806_read(uint8_t reg, uint8_t *value) __attribute__((weak_import));
++extern "C" int rk3588_rk806_write(uint8_t reg, uint8_t value) __attribute__((weak_import));
++extern "C" volatile int fydetab_halting_system __attribute__((weak_import));
++
++static int
++fydetab_pmic_read(uint8_t reg, uint8_t *val)
++{
++	if (&fydetab_rk806_raw_rw) {
++		return fydetab_rk806_raw_rw(0, reg, val);
++	}
++	if (&rk3588_rk806_read) {
++		return rk3588_rk806_read(reg, val);
++	}
++	return -1;
++}
++
++static int
++fydetab_pmic_write(uint8_t reg, uint8_t val)
++{
++	if (&fydetab_rk806_raw_rw) {
++		return fydetab_rk806_raw_rw(1, reg, &val);
++	}
++	if (&rk3588_rk806_write) {
++		return rk3588_rk806_write(reg, val);
++	}
++	return -1;
++}
++
++extern "C" void
++fydetab_rk806_dev_off(void)
++{
++	printf("fydetab: shutdown -> rk806 dev_off\n");
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++	if (&fydetab_backlight_off) {
++		fydetab_backlight_off();
++	}
++	if (!&fydetab_rk806_raw_rw && (!&rk3588_rk806_read || !&rk3588_rk806_write)) {
++		return;
++	}
++	uint8_t r5a = 0, r5b = 0, r62 = 0, r72 = 0, r76 = 0;
++	const int rc5a = fydetab_pmic_read(0x5a, &r5a);
++	const int rc5b = fydetab_pmic_read(0x5b, &r5b);
++	const int rc62 = fydetab_pmic_read(0x62, &r62);
++	const int rc72 = fydetab_pmic_read(0x72, &r72);
++	const int rc76 = fydetab_pmic_read(0x76, &r76);
++	printf("fydetab: rk806 pre 5a=%#x(%d) 5b=%#x(%d) 62=%#x(%d) 72=%#x(%d) 76=%#x(%d)\n",
++	    r5a, rc5a, r5b, rc5b, r62, rc62, r72, rc72, r76, rc76);
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++	if (rc72 == 0 && (r5a == 0x80 || r5b == 0x62)) {
++		if (rc76 == 0 && (r76 & 0x80u) == 0) {
++			(void)fydetab_pmic_write(0x76, (uint8_t)(r76 | 0x80u));
++		}
++		const uint8_t target = (uint8_t)(r72 | 0x01u);
++		const int wr = fydetab_pmic_write(0x72, target);
++		printf("fydetab: rk806 write 0x72=%#x rc=%d\n", target, wr);
++		if (&fydetab_klog_flush_now) {
++			fydetab_klog_flush_now();
++		}
++		for (int i = 0; i < 150; ++i) {
++			IODelay(1000);
++		}
++		if (rc62 == 0) {
++			(void)fydetab_pmic_write(0x62, (uint8_t)((r62 & ~0x07u) | 0x01u));
++		}
++		if (&fydetab_pmic_pwrctrl1_high) {
++			fydetab_pmic_pwrctrl1_high();
++		}
++		for (int i = 0; i < 150; ++i) {
++			IODelay(1000);
++		}
++	}
++}
++
++static int
++pe_psci_call(uint64_t function)
++{
++	DTEntry entry;
++	char const *method = NULL;
++	unsigned int size = 0;
++	bool hvc = false;
++
++	if (SecureDTFindEntry("name", "psci", &entry) == kSuccess &&
++	    SecureDTGetProperty(entry, "method", (void const **)&method, &size) == kSuccess &&
++	    method != NULL && size >= 3 && method[0] == 'h' && method[1] == 'v' && method[2] == 'c') {
++		hvc = true;
++	}
++
++	if (function == 0x84000008ULL) {
++		fydetab_rk806_dev_off();
++	}
++
++	printf("fydetab: psci call %#llx (%s)\n", (unsigned long long)function, hvc ? "hvc" : "smc");
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++
++	register uint64_t x0 __asm__ ("x0") = function;
++	register uint64_t x1 __asm__ ("x1") = 0;
++	register uint64_t x2 __asm__ ("x2") = 0;
++	register uint64_t x3 __asm__ ("x3") = 0;
++	if (hvc) {
++		__asm__ volatile ("hvc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3) : "memory");
++	} else {
++		__asm__ volatile ("smc #0" : "+r" (x0) : "r" (x1), "r" (x2), "r" (x3) : "memory");
++	}
++	printf("fydetab: psci %#llx returned %#llx\n", (unsigned long long)function, (unsigned long long)x0);
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
++#endif /* __arm64__ */
++
+ int
+ IOPlatformExpert::haltRestart(unsigned int type)
+ {
+@@ -363,6 +489,13 @@ IOPlatformExpert::haltRestart(unsigned int type)
+ 	if (PE_halt_restart) {
+ 		return (*PE_halt_restart)(type);
+ 	} else {
++#if defined(__arm64__)
++		if (type == kPEHaltCPU) {
++			(void)pe_psci_call(0x84000008ULL); /* SYSTEM_OFF */
++		} else if (type == kPERestartCPU || type == kPEPanicRestartCPU) {
++			(void)pe_psci_call(0x84000009ULL); /* SYSTEM_RESET */
++		}
++#endif
+ 		return -1;
+ 	}
+ }
+@@ -1098,10 +1231,29 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
+ 			if (!panic_begin_called) {
+ 				panic_begin_called = TRUE;
+ 				IOCPURunPlatformPanicActions(type, details);
++#if defined(__arm64__)
++				if (&fydetab_klog_flush_now) {
++					fydetab_klog_flush_now();
++				}
++#endif
+ 			}
+ 		}
+ 	} else if (type == kPEPanicDiagnosticsDone || type == kPEPanicDiagnosticsInProgress) {
+ 		IOCPURunPlatformPanicActions(type, details);
++#if defined(__arm64__)
++		if (type == kPEPanicDiagnosticsDone) {
++			if (&fydetab_klog_flush_now) {
++				fydetab_klog_flush_now();
++			}
++			if (&fydetab_halting_system && fydetab_halting_system) {
++				printf("fydetab: panic during RB_HALT -> cutting power\n");
++				if (&fydetab_klog_flush_now) {
++					fydetab_klog_flush_now();
++				}
++				(void)pe_psci_call(0x84000008ULL);
++			}
++		}
++#endif
+ 	}
+ 
+ skip_to_haltRestart:

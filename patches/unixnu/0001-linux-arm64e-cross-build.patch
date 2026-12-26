@@ -1,0 +1,70 @@
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index e183de2..3263a4f 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -163,6 +163,7 @@ EXTRA_MAKE_ARGS=()
+ # A fileset boot replaces com.apple.kernel inside a kernel collection: the
+ # native executable must carry chained fixups and split-segment records.
+ EXTRA_MAKE_ARGS+=("XNU_KERNEL_CHAINED_FIXUPS=${XNU_KERNEL_CHAINED_FIXUPS:-0}")
++EXTRA_MAKE_ARGS+=("XNU_SW_PAC=${XNU_SW_PAC:-0}")
+ ARM_DT_PLATFORM=${XNU_ARM_DT_PLATFORM:-0}
+ if [ "$ARM_DT_PLATFORM" != 0 ] && [ "$ARM_DT_PLATFORM" != 1 ]; then
+   echo 'XNU_ARM_DT_PLATFORM must be 0 or 1' >&2
+diff --git a/scripts/linux/prepare-xnu.py b/scripts/linux/prepare-xnu.py
+index efef7a6..8ffb92e 100755
+--- a/scripts/linux/prepare-xnu.py
++++ b/scripts/linux/prepare-xnu.py
+@@ -8,6 +8,7 @@
+ 
+ Each rewrite checks whether it is still needed, so both modes can run on every build.
+ """
++import os
+ from pathlib import Path
+ import shutil
+ import subprocess
+@@ -119,8 +120,11 @@ def build_cc_kext():
+     objects = src / 'cc_kext'
+     objects.mkdir(parents=True, exist_ok=True)
+     out.parent.mkdir(parents=True, exist_ok=True)
++    arch = os.environ.get('UNIXNU_XNU_ARCH', 'arm64')
++    ios_version = os.environ.get('UNIXNU_IOS_VERSION', '17.0')
++    triple = f'{arch}-apple-ios{ios_version}'
+     for name in PROFILE_SOURCES:
+-        subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-arch', 'arm64', '-isysroot', FAKEROOT,
++        subprocess.run(['xcrun', 'clang', '-target', triple, '-arch', arch, '-isysroot', FAKEROOT,
+                         '-mkernel', '-DKERNEL_USE', '-O3', '-fPIC', '-w',
+                         '-I', rt / 'include', '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',
+                         '-idirafter', src / 'Libc/include', '-idirafter', XNU / 'libsyscall/wrappers',
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 43e7a3d..bb9c385 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -112,13 +112,25 @@ def linux_env(ctx):
+         if not path.exists():
+             raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
+     fakeroot = ctx.tree / '.cache/fakeroot'
++    arch = 'arm64'
++    ios_version = '17.0'
++    if ctx.schema_version == 2:
++        arch = load_toml(ctx.profile_roots['arch'] / 'profile.toml').get('arch', {}).get('name', 'arm64')
++        ios_version = str(ctx.board.get('os', {}).get('ios_version', '17.0'))
++    extra_flags = '-mllvm -disable-atexit-based-global-dtor-lowering'
++    if arch == 'arm64e':
++        extra_flags = (
++            '-fptrauth-function-pointer-type-discrimination '
++            '-mllvm -disable-atexit-based-global-dtor-lowering '
++            '-D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1'
++        )
+     return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
+             'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
+             'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
+-            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',
++            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': ios_version,
+             'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
+-            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
+-            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
++            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': f'{arch}-apple-ios{ios_version}',
++            'CROSS_EXTRA_FLAGS': extra_flags,
+             'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
+ 
+ 

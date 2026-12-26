@@ -1,0 +1,201 @@
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 032d9e0..b9c8534 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -733,6 +733,127 @@ pl011_uart_setup(const DeviceTreeNode *const devicetree_node)
+ 
+ /*****************************************************************************/
+ 
++/*
++ * 16550-compatible UART: Rockchip RK3588 UART2 (Synopsys DesignWare APB UART).
++ * Registered whenever the ADT contains /arm-io/uart16550 (without needing an
++ * AAPL,phandle or /defaults/serial-device). Leaves LCR/DLL/DLH as configured
++ * by UEFI/TF-A and only masks the UART's own interrupts.
++ */
++#define SERIAL_16550_UART       ((serial_device_t)0x20)
++
++#define U16550_RBR_THR          0u
++#define U16550_IER              1u
++#define U16550_LSR              5u
++#define U16550_LSR_DR           0x01u
++#define U16550_LSR_THRE         0x20u
++#define U16550_TX_SPIN          20000u
++
++static vm_offset_t u16550_base_vaddr = 0;
++static uint32_t u16550_reg_shift = 2;
++static uint32_t u16550_io_width = 4;
++static bool u16550_tx_wedged = false;
++
++static inline uint32_t
++u16550_read(unsigned int reg)
++{
++	vm_offset_t addr = u16550_base_vaddr + ((vm_offset_t)reg << u16550_reg_shift);
++
++	if (u16550_io_width == 1) {
++		return *(volatile uint8_t *)addr;
++	}
++	return *(volatile uint32_t *)addr;
++}
++
++static inline void
++u16550_write(unsigned int reg, uint32_t value)
++{
++	vm_offset_t addr = u16550_base_vaddr + ((vm_offset_t)reg << u16550_reg_shift);
++
++	if (u16550_io_width == 1) {
++		*(volatile uint8_t *)addr = (uint8_t)value;
++	} else {
++		*(volatile uint32_t *)addr = value;
++	}
++}
++
++static void
++u16550_init(void)
++{
++	u16550_write(U16550_IER, 0);
++}
++
++static unsigned int
++u16550_tr0(void)
++{
++	if (!u16550_tx_wedged) {
++		for (uint32_t i = 0; i < U16550_TX_SPIN; i++) {
++			if (u16550_read(U16550_LSR) & U16550_LSR_THRE) {
++				return 1;
++			}
++		}
++		u16550_tx_wedged = true;
++	}
++	return 1;
++}
++
++static void
++u16550_td0(uint8_t c)
++{
++	u16550_write(U16550_RBR_THR, c);
++}
++
++static unsigned int
++u16550_rr0(void)
++{
++	uint32_t lsr = u16550_read(U16550_LSR);
++
++	return (lsr != 0xFFFFFFFFu) && (lsr & U16550_LSR_DR);
++}
++
++static uint8_t
++u16550_rd0(void)
++{
++	return (uint8_t)u16550_read(U16550_RBR_THR);
++}
++
++SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) u16550_serial_functions =
++{
++	.init = u16550_init,
++	.transmit_ready = u16550_tr0,
++	.transmit_data = u16550_td0,
++	.receive_ready = u16550_rr0,
++	.receive_data = u16550_rd0,
++	.device = SERIAL_16550_UART
++};
++
++static void
++u16550_uart_setup(const DeviceTreeNode *const devicetree_node)
++{
++	const uintptr_t *reg_prop = NULL;
++	const uint32_t *prop_value = NULL;
++	unsigned int prop_size = 0;
++
++	if (SecureDTGetProperty(devicetree_node, "reg", (void const **)&reg_prop, &prop_size) != kSuccess ||
++	    prop_size < 2 * sizeof(uintptr_t)) {
++		return;
++	}
++	if (SecureDTGetProperty(devicetree_node, "reg-shift", (void const **)&prop_value, &prop_size) == kSuccess &&
++	    prop_size == sizeof(uint32_t) && *prop_value <= 3) {
++		u16550_reg_shift = *prop_value;
++	}
++	prop_value = NULL;
++	if (SecureDTGetProperty(devicetree_node, "reg-io-width", (void const **)&prop_value, &prop_size) == kSuccess &&
++	    prop_size == sizeof(uint32_t) && (*prop_value == 1 || *prop_value == 4)) {
++		u16550_io_width = *prop_value;
++	}
++	u16550_base_vaddr = ml_io_map(pe_arm_get_soc_base_phys() + reg_prop[0], (vm_size_t)reg_prop[1]);
++	if (u16550_base_vaddr != 0) {
++		register_serial_functions(&u16550_serial_functions);
++	}
++}
++
++/*****************************************************************************/
++
+ /**
+  * Output @str onto every registered serial interface by polling.
+  *
+@@ -908,36 +1029,42 @@ serial_init(void)
+ 
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
+ 
+-	// Get the phandle of the serial device XNU has been configured to use.
+-	uint32_t phandle;
+-	if (!get_serial_device_phandle(&phandle)) {
+-		// XNU has not been configured to use a serial device; return early.
+-		return 0;
++	/* 16550-compatible UART (/arm-io/uart16550) does not require an AAPL,phandle. */
++	const DeviceTreeNode *u16550_node = NULL;
++	if (SecureDTFindNodeWithStringProperty("name", "uart16550", &u16550_node) == kSuccess) {
++		u16550_uart_setup(u16550_node);
+ 	}
+ 
+-	// Look at the "compatible" string in the devicetree node referenced by the
+-	// "serial-device" phandle property to see which driver we should use.
+-	const DeviceTreeNode *serial_device_node;
+-	if (SecureDTFindNodeWithPhandle(phandle, &serial_device_node) != kSuccess) {
+-		panic("Unable to find a devicetree node with phandle %x", phandle);
+-	}
+-	const char *compatible;
+-	unsigned int compatible_size;
+-	if (SecureDTGetProperty(serial_device_node, "compatible", (const void **)&compatible, &compatible_size) != kSuccess) {
+-		panic("The serial device devicetree node doesn't have a 'compatible' string");
+-	}
++	// Get the phandle of the serial device XNU has been configured to use.
++	uint32_t phandle;
++	if (get_serial_device_phandle(&phandle)) {
++		// Look at the "compatible" string in the devicetree node referenced by the
++		// "serial-device" phandle property to see which driver we should use.
++		const DeviceTreeNode *serial_device_node;
++		if (SecureDTFindNodeWithPhandle(phandle, &serial_device_node) != kSuccess) {
++			panic("Unable to find a devicetree node with phandle %x", phandle);
++		}
++		const char *compatible;
++		unsigned int compatible_size;
++		if (SecureDTGetProperty(serial_device_node, "compatible", (const void **)&compatible, &compatible_size) != kSuccess) {
++			panic("The serial device devicetree node doesn't have a 'compatible' string");
++		}
+ 
+-	// Call the setup function for the identified serial device driver.
+-	bool found_matching_driver = false;
+-	const int n_drivers = sizeof(driver_setup_functions) / sizeof(driver_setup_functions[0]);
+-	for (int i = 0; i < n_drivers; i++) {
+-		if (strcmp(compatible, driver_setup_functions[i].compatible) == 0) {
+-			found_matching_driver = true;
+-			driver_setup_functions[i].setup(serial_device_node);
++		// Call the setup function for the identified serial device driver.
++		bool found_matching_driver = false;
++		const int n_drivers = sizeof(driver_setup_functions) / sizeof(driver_setup_functions[0]);
++		for (int i = 0; i < n_drivers; i++) {
++			if (strcmp(compatible, driver_setup_functions[i].compatible) == 0) {
++				found_matching_driver = true;
++				driver_setup_functions[i].setup(serial_device_node);
++			}
+ 		}
+-	}
+-	if (!found_matching_driver) {
+-		panic("Unable to find serial device driver for '%s'", compatible);
++		if (!found_matching_driver) {
++			panic("Unable to find serial device driver for '%s'", compatible);
++		}
++	} else if (gPESF == NULL) {
++		// XNU has not been configured to use a serial device; return early.
++		return 0;
+ 	}
+ 
+ 	fns = gPESF;

@@ -1,0 +1,27 @@
+# ARMv8.2-A (no hardware FEAT_PAuth) 3-tier SW-PAC + macOS 27.3 (xnu-12377.121.6) patches
+01-sw-pac-config-and-keys.patch
+02-sw-pac-canonical-pointers.patch
+03-sw-pac-sleh-synchronous.patch
+04-macos-4k-512g-user-va.patch
+05-macos-lockdown-mode-state-public.patch
+06-smp-clean-cpu-ttep.patch
+08-decmpfs-swpac-verify-clean.patch
+09-swpac-skip-vmtc-revalidate.patch
+10-arm64e-iokit-kactive-ptmf.patch
+11-iodmacommand-dma-noncoherent.patch
+12-gpu-addon-verify-recreate.patch
+14-macos-addon-daemons.patch
+
+# Rockchip RK3588S & Fydetab Duo board patches for xnu-12377.121.6
+20-rk3588-pe-serial-16550.patch
+21-rk3588-boot-cpu-mpidr.patch
+22-rk3588-smp-el2.patch
+23-fydetab-psci-halt-system-off.patch
+24-fydetab-halt-watchdog.patch
+25-rk3588-sctlr-uct.patch
+26-rk3588-wc-batch-flush.patch
+27-rk3588-cpu-idle.patch
+28-rk3588-slow-cores.patch
+29-fydetab-sdmmc-klog.patch
+30-linux-clang-ptrauth-compat.patch
+31-kernel-stack-shift.patch
