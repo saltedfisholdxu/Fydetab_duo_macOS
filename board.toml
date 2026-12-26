@@ -89,7 +89,7 @@ kernel_args = [
   "debug=0x144",
   "kt_fixed_zones=120",
   "-no_slto_panic",
-  "use_contiguous_hint=1",
+  "use_contiguous_hint=0",
   "apfs-boot-shim=1",
   "acm_fastsim=1",
   "sw-pac=canonical",
