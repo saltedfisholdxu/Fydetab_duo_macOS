@@ -207,7 +207,7 @@ void fydetab_source_storage_probe(void) {
         kick_service_matching(IOService::nameMatching("sdmmc"));
         // Wait briefly for NativeSdmmc to finish GPT + SHNGROOT scan before starting NativeRamBlock
         // so persistent store open sees the exact macos_userdata store geometry immediately.
-        for (unsigned tick = 0; tick < 100 && !native_emmc_ready; ++tick) {
+        for (unsigned tick = 0; tick < 100 && !__atomic_load_n(&native_emmc_ready, __ATOMIC_ACQUIRE); ++tick) {
             IOSleep(50);
         }
         IOService *res = IOService::getResourceService();

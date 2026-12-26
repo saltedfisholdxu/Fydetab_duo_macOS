@@ -1212,7 +1212,7 @@ void audioServe() {
     printf("fydetab: audio: failed to publish IOService\n");
     return;
   }
-  char grant[128] = "audiomxd,mediaserverd";
+  char grant[128] = "audiomxd,mediaserverd,coreaudiod";
   PE_parse_boot_argn("evb10-audio-grant", grant, sizeof grant);
   gE.service->setProperty("NativeSandboxGrantProcess", grant);
   __atomic_store_n(&gE.serving, 1u, __ATOMIC_RELEASE);

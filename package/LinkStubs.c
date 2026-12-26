@@ -25,35 +25,51 @@ STUB void native_exit_trace(int pid, const char *name, int status) {
     (void)pid; (void)name; (void)status;
 }
 
-/* Optional Mali cache flush hook (overridden when Ken-u/Mali is linked in Milestone 2) */
-STUB void mali_clean_caches(void) {}
+/* Optional Mali cache flush hook (overridden when Ken-u/Mali is linked in Milestone 2).
+ * Must match FydetabVopDirect.cpp (`extern "C" bool mali_clean_caches(void)`). */
+STUB bool mali_clean_caches(void) { return false; }
 
-/* Optional AP6275P Wi-Fi data-plane hooks (overridden when FydetabWifi is linked in Milestone 2) */
-STUB int fydetab_wifi_get_mac(uint8_t mac[6]) { (void)mac; return 0; }
+/* Optional AP6275P Wi-Fi data-plane hooks (overridden when FydetabWifi is linked in Milestone 2).
+ * fydetab_wifi_get_mac returns 0 ONLY on success (FydetabEthernet.cpp:123), so stub must return -1. */
+STUB int fydetab_wifi_get_mac(uint8_t mac[6]) { (void)mac; return -1; }
 STUB int fydetab_wifi_tx_active(void) { return 0; }
 STUB int fydetab_wifi_tx_mbuf(void *m) { (void)m; return -1; }
 
-/* Qualcomm DPU / Adreno / sheng weak_import hooks in NativeLegacyDisplay (inert on RK3588S) */
+/* Qualcomm DPU / Adreno / sheng weak_import hooks in NativeLegacyDisplay (inert on RK3588S).
+ * IMPORTANT: Because arm64e static kernel builds require non-weak definitions here, `&native_adreno_*`
+ * evaluates non-NULL in NativeLegacyDisplay::gpuWrote() / gpuWroteLayers(). Returning false would
+ * cause an infinite 200 us fenceTimer spin on any direct-scanout path; returning true with retired==0
+ * and submitted==0 reports immediate completion (zero pending GPU work). */
 STUB volatile uint32_t native_ufs_dpu_state;
 STUB uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
     (void)slot; (void)pages; (void)count;
     return 0;
 }
-STUB bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
-    (void)a; (void)b; (void)c; (void)d;
-    return false;
+STUB bool native_adreno_both_rings_fences(uint32_t *r0_sub, uint32_t *r0_hw, uint32_t *r1_sub, uint32_t *r1_hw) {
+    if (r0_sub) *r0_sub = 0;
+    if (r0_hw) *r0_hw = 0;
+    if (r1_sub) *r1_sub = 0;
+    if (r1_hw) *r1_hw = 0;
+    return true;
 }
 STUB bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) {
-    (void)submitted; (void)retired;
-    return false;
+    if (submitted) *submitted = 0;
+    if (retired) *retired = 0;
+    return true;
 }
-STUB bool native_adreno_fences_detail(uint32_t *a, uint32_t *b, uint32_t *c) {
-    (void)a; (void)b; (void)c;
-    return false;
+STUB bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail) {
+    if (submitted) *submitted = 0;
+    if (retired) *retired = 0;
+    if (detail) { detail[0] = 0; detail[1] = 0; detail[2] = 4; }
+    return true;
 }
 STUB bool native_adreno_surface_fence(uint64_t a, uint64_t b, uint64_t c, void *info) {
-    (void)a; (void)b; (void)c; (void)info;
-    return false;
+    (void)a; (void)b; (void)c;
+    if (info) {
+        uint32_t *w = (uint32_t *)info;
+        for (unsigned i = 0; i < 9; ++i) w[i] = 0;
+    }
+    return true;
 }
 STUB void native_adreno_register_display_wake(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; }
 STUB void native_adreno_arm_display_watch(uint32_t a, uint32_t b, uint32_t c, bool d) {
@@ -76,14 +92,14 @@ STUB bool native_dpu_query_ubwc_surface(uint64_t a, uint32_t *b, uint32_t *c, ui
     (void)a; (void)b; (void)c; (void)d; (void)e;
     return false;
 }
-STUB bool native_dpu_ubwc_companion_matches(uint64_t a, const void *b, bool c) {
-    (void)a; (void)b; (void)c;
-    return false;
+STUB bool native_dpu_ubwc_companion_matches(uint64_t a, const void *b, bool cur_active) {
+    (void)a; (void)b;
+    return !cur_active;
 }
 
-STUB bool native_gpu_trace_enabled(void) { return false; }
-STUB void native_gpu_trace_record(uint32_t a, uint64_t b, uint64_t c, uint64_t d) {
-    (void)a; (void)b; (void)c; (void)d;
+STUB int native_gpu_trace_enabled(void) { return 0; }
+STUB void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint64_t *values, uint32_t count) {
+    (void)event; (void)pid; (void)values; (void)count;
 }
 
 STUB int qcom_dsi_backlight_set_level(int32_t level_q16) { (void)level_q16; return 0; }

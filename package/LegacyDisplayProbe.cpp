@@ -167,8 +167,9 @@ void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes = reinterpret_cast<const unsigned char *>(display);
     uint64_t current = 0, pending = 0;
     uint32_t completed = 0, presented = 0, frames = 0;
-    memcpy(&current, bytes + 5472, 8);
-    memcpy(&pending, bytes + 5480, 8);
+    // 26C5035r IOMobileFramebufferLegacy: kLegacyCurrentSwap=8192, pending head=8200.
+    memcpy(&current, bytes + 8192, 8);
+    memcpy(&pending, bytes + 8200, 8);
     memcpy(&completed, bytes + 5820, 4);
     memcpy(&presented, bytes + 5824, 4);
     memcpy(&frames, bytes + 252, 4);

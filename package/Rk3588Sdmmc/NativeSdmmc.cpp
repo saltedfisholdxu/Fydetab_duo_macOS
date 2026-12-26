@@ -1679,7 +1679,22 @@ bool NativeSdmmc::start(IOService *provider) {
   IOLog("NativeSdmmc: %llu blocks read, %llu cmds, %llu retries, %llu failures\n",
         ull(host.stats.blocks), ull(host.stats.commands), ull(host.stats.retries), ull(host.stats.failures));
   if (!gpt) return false;
-  native_emmc_ready = 1;
+
+#if defined(FYDETAB_MACOS27)
+  // Publish persistent store owner BEFORE raising native_emmc_ready so fydetab_source_storage_probe()
+  // / NativeRamBlock::attachStore() can never observe native_emmc_ready==1 with gFydetabStoreOwner==nullptr.
+  if (mode == 4 && rootReady) {
+    extern NativeSdmmc *volatile gFydetabStoreOwner;
+    extern uint64_t gFydetabStoreUserdataFirst, gFydetabStoreUserdataLast, gFydetabStoreRootEnd;
+    gFydetabStoreUserdataFirst = userdataFirst;
+    gFydetabStoreUserdataLast = userdataLast;
+    gFydetabStoreRootEnd = rootLba + (root.imageBytes + sdmmc::kBlockBytes - 1u) / sdmmc::kBlockBytes;
+    __asm__ volatile("dmb ish" ::: "memory");
+    __atomic_store_n(&gFydetabStoreOwner, this, __ATOMIC_RELEASE);
+  }
+#endif
+
+  __atomic_store_n(&native_emmc_ready, 1u, __ATOMIC_RELEASE);
   registerService();
 
   if (logLast > logFirst + kLogSuperBlocks + kLogSlotBlocks && bootArg("fydetab-klog", 1) && &fydetab_klog_buf) {
@@ -1693,18 +1708,6 @@ bool NativeSdmmc::start(IOService *provider) {
       }
     }
   }
-
-#if defined(FYDETAB_MACOS27)
-  if (mode == 4 && rootReady) {
-    extern NativeSdmmc *volatile gFydetabStoreOwner;
-    extern uint64_t gFydetabStoreUserdataFirst, gFydetabStoreUserdataLast, gFydetabStoreRootEnd;
-    gFydetabStoreUserdataFirst = userdataFirst;
-    gFydetabStoreUserdataLast = userdataLast;
-    gFydetabStoreRootEnd = rootLba + (root.imageBytes + sdmmc::kBlockBytes - 1u) / sdmmc::kBlockBytes;
-    __asm__ volatile("dmb ish" ::: "memory");
-    gFydetabStoreOwner = this;
-  }
-#endif
 
   bool published = false;
   if (mode == 2) {

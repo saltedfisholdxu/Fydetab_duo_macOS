@@ -3,7 +3,7 @@ schema_version = 2
 [board]
 name = "fydetabduo"
 soc = "RK3588"
-description = "Fyde Innovations Fydetab Duo (Rockchip RK3588S) — macOS 27.3 (26C5035r)"
+description = "Fyde Innovations Fydetab Duo (Rockchip RK3588S) - macOS 27.3 (26C5035r)"
 kit = "fydetabduo"
 soc_source = "rk3588"
 os_profile = "macos-27.3-26C5035r"
@@ -76,7 +76,7 @@ include_dirs = ["soc:dts"]
 volume = "FYDEMAC"
 size_mib = 256
 loader = "firmware"
-title = "UniXNU Fydetab Duo — macOS 27.3"
+title = "UniXNU Fydetab Duo - macOS 27.3"
 dram_size = "0xF8000000"
 panic_screen = false
 pmgr_symbol = ""
