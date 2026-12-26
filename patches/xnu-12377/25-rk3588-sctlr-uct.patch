@@ -1,17 +1,17 @@
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
-index 6d4c353..2dcb1ef 100644
+index 6d4c353..8c91d41 100644
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
-@@ -620,7 +620,11 @@
+@@ -749,7 +749,11 @@
+ #define SCTLR_TP2_DEFAULT      0
+ #endif
  
- #else /* !HAS_MTE */
- 
--#define SCTLR_EXTRA               (0)
+-#define SCTLR_OTHER            0
 +/*
 + * RK3588: allow EL0 reads of CTR_EL0 (UCT) so userspace cache maintenance
 + * queries line size without trapping SIGILL.
 + */
-+#define SCTLR_EXTRA               (SCTLR_UCT_ENABLED)
++#define SCTLR_OTHER            (SCTLR_UCT_ENABLED)
  
- #endif /* HAS_MTE */
- 
+ #define SCTLR_EL1_REQUIRED \
+ 	(SCTLR_RESERVED | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \

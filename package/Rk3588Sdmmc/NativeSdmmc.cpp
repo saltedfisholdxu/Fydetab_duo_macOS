@@ -307,6 +307,7 @@ class NativeSdmmc : public IOService {
                   const sdmmc::SeedInfo &seedInfo, uint32_t seedCrc, uint32_t generation);
   static void dataPublisher(void *self, wait_result_t);
   static void klogFlusher(void *self, wait_result_t);
+  bool initKlog();
   void runKlogFlusher();
   NativeSdmmcBlock *publishWindow(const char *label, uint64_t first, uint64_t blocks, unsigned role = 0, bool writable = false);
   void publishRoot();
@@ -789,10 +790,21 @@ bool originalStorageClassMatches() {
   const OSMetaClass *base = &IOBlockStorageDevice::gMetaClass;
   const OSMetaClass *service = &IOService::gMetaClass;
   unsigned baseSize = base->getClassSize(), serviceSize = service->getClassSize();
+#if defined(FYDETAB_MACOS27)
+  // Under CONFIG_XNU_SOURCE_STORAGE=y on macOS 27.3, UniXNUBlockStorageDevice inherits
+  // from kext IOStorageFamily's IOBlockStorageDevice::gMetaClass, whose superclass is IOService.
+  const OSMetaClass *kextBase = base->getSuperClass();
+  const unsigned kextSize = kextBase ? kextBase->getClassSize() : 0u;
+  const bool linked = kextBase && kextBase->getSuperClass() == service && kextSize == sizeof(IOBlockStorageDevice);
+  IOLog("NativeSdmmc: IOBlockStorageDevice size 0x%x (kext 0x%x, expect 0x%x), IOService 0x%x (expect 0x%x), parent %s\n",
+        baseSize, kextSize, static_cast<unsigned>(sizeof(IOBlockStorageDevice)), serviceSize,
+        static_cast<unsigned>(sizeof(IOService)), linked ? "ok" : "WRONG");
+#else
   bool linked = base->getSuperClass() == service;
   IOLog("NativeSdmmc: IOBlockStorageDevice size 0x%x (expect 0x%x), IOService 0x%x (expect 0x%x), parent %s\n",
         baseSize, static_cast<unsigned>(sizeof(IOBlockStorageDevice)), serviceSize, static_cast<unsigned>(sizeof(IOService)),
         linked ? "ok" : "WRONG");
+#endif
   return baseSize == sizeof(IOBlockStorageDevice) && serviceSize == sizeof(IOService) && linked;
 }
 
@@ -1506,14 +1518,14 @@ extern "C" void fydetab_klog_flush_now(void) {
   if (controller) controller->flushKlogNow(true);
 }
 
-void NativeSdmmc::runKlogFlusher() {
-  if (!&fydetab_klog_buf || !&fydetab_klog_head || !&fydetab_klog_size) return;
+bool NativeSdmmc::initKlog() {
+  if (!&fydetab_klog_buf || !&fydetab_klog_head || !&fydetab_klog_size) return false;
   const uint32_t ringSize = fydetab_klog_size;
-  if (!ringSize || (ringSize & (ringSize - 1u)) != 0) return;
+  if (!ringSize || (ringSize & (ringSize - 1u)) != 0) return false;
   const uint64_t totalBlocks = logLast - logFirst + 1;
-  if (totalBlocks < kLogSuperBlocks + kLogSlotBlocks) return;
+  if (totalBlocks < kLogSuperBlocks + kLogSlotBlocks) return false;
   const uint32_t maxSlots = static_cast<uint32_t>((totalBlocks - kLogSuperBlocks) / kLogSlotBlocks);
-  if (!maxSlots) return;
+  if (!maxSlots) return false;
 
   alignas(8) uint8_t blk[sdmmc::kBlockBytes];
   LogSuper super;
@@ -1532,7 +1544,7 @@ void NativeSdmmc::runKlogFlusher() {
   encodeLogSuper(blk, super);
   if (writeBlocks(logFirst, 1, blk) != kIOReturnSuccess) {
     IOLog("NativeSdmmc: fydelog: failed to write superblock at lba %llu\n", ull(logFirst));
-    return;
+    return false;
   }
   encodeLogSlotHdr(blk, super.bootSeq, 0, 0, 0);
   (void)writeBlocks(slotLba, 1, blk);
@@ -1542,7 +1554,7 @@ void NativeSdmmc::runKlogFlusher() {
         ull(totalBlocks >> 11), super.bootSeq, super.currentSlot, maxSlots, ull(slotLba));
 
   uint8_t *scratch = static_cast<uint8_t *>(IOMallocData(kLogFlushChunk));
-  if (!scratch) return;
+  if (!scratch) return false;
   gKlogSlotLba = slotLba;
   gKlogMaxPayload = maxPayload;
   gKlogFlushed = 0;
@@ -1551,10 +1563,14 @@ void NativeSdmmc::runKlogFlusher() {
   gKlogScratch = scratch;
   __asm__ volatile("dmb ish" ::: "memory");
   gKlogController = this;
+  flushKlogNow(false);
+  return true;
+}
 
+void NativeSdmmc::runKlogFlusher() {
   for (;;) {
-    flushKlogNow(false);
     IOSleep(2000);
+    flushKlogNow(false);
   }
 }
 
@@ -1694,11 +1710,10 @@ bool NativeSdmmc::start(IOService *provider) {
   }
 #endif
 
-  __atomic_store_n(&native_emmc_ready, 1u, __ATOMIC_RELEASE);
-  registerService();
-
+  // Initialize FYDELOG2 synchronously BEFORE raising native_emmc_ready so even an
+  // immediate crash inside NativeRamBlock or vfs_mountroot flushes the early klog cleanly.
   if (logLast > logFirst + kLogSuperBlocks + kLogSlotBlocks && bootArg("fydetab-klog", 1) && &fydetab_klog_buf) {
-    if (enableAuxWrites(logFirst, logLast)) {
+    if (enableAuxWrites(logFirst, logLast) && initKlog()) {
       thread_t logThread = nullptr;
       retain();
       if (kernel_thread_start(klogFlusher, this, &logThread) == KERN_SUCCESS) {
@@ -1708,6 +1723,9 @@ bool NativeSdmmc::start(IOService *provider) {
       }
     }
   }
+
+  __atomic_store_n(&native_emmc_ready, 1u, __ATOMIC_RELEASE);
+  registerService();
 
   bool published = false;
   if (mode == 2) {

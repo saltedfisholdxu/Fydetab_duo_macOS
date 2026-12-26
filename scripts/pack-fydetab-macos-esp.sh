@@ -95,7 +95,8 @@ def replace_arg(line: str, key: str, val: str) -> str:
     out.append(f"{key}={val}")
     return " ".join(out)
 
-safe_args = replace_arg(replace_arg(base_args, "smp", "0"), "cpumask", "1")
+# RK3588S boot core is A55 cpu4 (bit 4 = 16); cpumask=1 disables the boot CPU and panics arm_init.c:662.
+safe_args = replace_arg(replace_arg(base_args, "smp", "0"), "cpumask", "16")
 
 new_toml = f'''version = 1
 [boot]
@@ -255,10 +256,12 @@ with tempfile.TemporaryDirectory() as td:
     adt_path = os.path.join(td, "kernel.macho.adt")
     mtool("mcopy", "-i", payload_img, "::/EFI/UniXNU/Payloads/kernel.macho.adt", adt_path)
     adt_raw = open(adt_path, "rb").read()
-    for tok in (b"fyde,fydetab-duo", b"PackedRAMDisk", b"vmm-present", b"sleep-disabled", b"darwinboot-memory-outside-kept"):
+    for tok in (b"fyde,fydetab-duo", b"PackedRAMDisk", b"vmm-present", b"sleep-disabled", b"darwinboot-memory-outside-kept", b"kernel-ctrr-to-be-enabled"):
         if tok not in adt_raw:
             raise SystemExit(f"FATAL [Gate 3]: missing required ADT token {tok!r}")
-print("  [PASS Gate 3] kernel.macho.adt verified (fyde,fydetab-duo, PackedRAMDisk, vmm-present, lower-bank RAM adoption)")
+    if b"partially-occluded-display" in adt_raw:
+        raise SystemExit("FATAL [Gate 3]: presence-only partially-occluded-display must be removed from ADT")
+print("  [PASS Gate 3] kernel.macho.adt verified (fyde,fydetab-duo, kernel-ctrr-to-be-enabled, no notch, PackedRAMDisk, vmm-present, lower-bank RAM)")
 
 # Gate 4: unixnu.toml schema (version=1, [boot], [ui] zero-clipping, type="xnu", ASCII titles, cmdline < 1000B)
 #         + dualboot-entries.toml Gate D compatibility verification
@@ -347,9 +350,14 @@ def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
         n = max(n, eff)
         if eff >= 1000:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} confirmed args len {eff} >= 1000")
-    for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "apfs-boot-shim=1", "acm_fastsim=1"):
+    for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "apfs-boot-shim=1", "acm_fastsim=1", "use_contiguous_hint=0", "wdt=-1"):
         if req_arg not in args:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing required boot-arg {req_arg!r}")
+    m_mask = re.search(r"\bcpumask=(\S+)", args)
+    if m_mask:
+        mask_val = int(m_mask.group(1), 0)
+        if (mask_val & 0x10) == 0:
+            raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} cpumask={m_mask.group(1)} disables RK3588S boot CPU cpu4 (bit 4)!")
     if eid == "macos-init-data":
         if not e.get("confirm") or not e.get("confirm_titles") or not e.get("confirm_args"):
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing confirm/confirm_titles/confirm_args")

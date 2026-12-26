@@ -86,7 +86,7 @@ kernel_args = [
   "-v",
   "serial=3",
   "vc-text=1",
-  "debug=0x144",
+  "debug=0x14e",
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
@@ -107,6 +107,7 @@ kernel_args = [
   "armcpu-self-ipi=1",
   "cpumask=31",
   "sched-slowcpus=240",
+  "wdt=-1",
   "wdt-kick=1800",
   "offline-mobile-graphics-load=1",
   "offline-legacy-register=1",
@@ -159,6 +160,13 @@ enabled = false
 
 [adt]
 
+[adt.chosen]
+
+[adt.chosen.u32]
+# RK3588S has no Apple CTRR hardware; required so ml_unsafe_kernel_text_init()
+# initializes before bsd_autoconf() -> sdt_init() -> ml_unsafe_kernel_text().
+kernel-ctrr-to-be-enabled = 0
+
 [adt.defaults]
 
 [adt.defaults.u32]
@@ -175,4 +183,7 @@ model = "fyde,fydetab-duo"
 "artwork-device-subtype" = 0
 "has-round-cornered-mac-display" = 0
 "oled-display" = 0
-"partially-occluded-display" = 0
+
+[os_overrides."macos-27.3-26C5035r"]
+# partially-occluded-display is presence-only in libMobileGestalt and inherited as =1 from os profile.toml.
+remove = ["adt.product.u32.partially-occluded-display"]

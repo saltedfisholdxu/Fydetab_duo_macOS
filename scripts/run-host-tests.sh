@@ -45,19 +45,50 @@ if len(cmdline) >= 880:
     sys.exit(f"FAIL: board.toml default kernel_args is {len(cmdline)} bytes (>= 880 budget)")
 if not cmdline.isascii():
     sys.exit("FAIL: non-ASCII character in board.toml kernel_args!")
+for req in ("use_contiguous_hint=0", "wdt=-1", "debug=0x14e", "sw-pac=canonical"):
+    if req not in args:
+        sys.exit(f"FAIL: board.toml kernel_args missing required {req!r}")
+chosen_u32 = board.get("adt", {}).get("chosen", {}).get("u32", {})
+if chosen_u32.get("kernel-ctrr-to-be-enabled") != 0:
+    sys.exit(f"FAIL: board.toml missing [adt.chosen.u32] kernel-ctrr-to-be-enabled = 0 (got {chosen_u32!r})")
+prod_u32 = board.get("adt", {}).get("product", {}).get("u32", {})
+if "partially-occluded-display" in prod_u32:
+    sys.exit("FAIL: board.toml must not set presence-only partially-occluded-display")
+os_rem = board.get("os_overrides", {}).get("macos-27.3-26C5035r", {}).get("remove", [])
+if "adt.product.u32.partially-occluded-display" not in os_rem:
+    sys.exit("FAIL: board.toml must remove inherited adt.product.u32.partially-occluded-display in os_overrides")
 
-# Static publication-order invariant: gFydetabStoreOwner must be published BEFORE native_emmc_ready in NativeSdmmc::start()
+# Static invariants in NativeSdmmc.cpp:
+#  1) gFydetabStoreOwner AND initKlog() must precede native_emmc_ready in NativeSdmmc::start()
+#  2) FYDETAB_MACOS27 originalStorageClassMatches() checks kextBase->getSuperClass() == service
 sdmmc_src = (dev / "package/Rk3588Sdmmc/NativeSdmmc.cpp").read_text()
 m_start = re.search(r"bool\s+NativeSdmmc::start\s*\([^)]*\)\s*\{.*?\n\}", sdmmc_src, re.S)
 if not m_start:
     sys.exit("FAIL: NativeSdmmc::start() not found")
 body = re.sub(r"//.*", "", m_start.group(0))
 i_owner = body.find("gFydetabStoreOwner")
+i_klog = body.find("initKlog()")
 i_ready = body.find("native_emmc_ready")
-if i_owner < 0 or i_ready < 0 or i_owner > i_ready:
-    sys.exit(f"FAIL: race invariant violated in NativeSdmmc::start(): gFydetabStoreOwner ({i_owner}) must precede native_emmc_ready ({i_ready})")
+if i_owner < 0 or i_klog < 0 or i_ready < 0 or i_owner > i_ready or i_klog > i_ready:
+    sys.exit(f"FAIL: race invariant violated in NativeSdmmc::start(): owner={i_owner}, initKlog={i_klog}, ready={i_ready}")
+if "kextBase->getSuperClass() == service" not in sdmmc_src:
+    sys.exit("FAIL: NativeSdmmc.cpp missing FYDETAB_MACOS27 kext IOBlockStorageDevice parent check")
 
-print(f"PASS: eMMC disabled, no ADT interrupts, ASCII EFI strings, store-before-ready order OK, default kernel_args={len(cmdline)}/880 bytes")
+# Static invariants in kernel patches, KeyStoreProbe, and ESP packager
+halt_patch = (dev / "patches/xnu-12377/23-fydetab-psci-halt-system-off.patch").read_text()
+if "type == kPERestartCPU || type == kPEPanicRestartCPU" in halt_patch or "panic halted on screen" not in halt_patch:
+    sys.exit("FAIL: 23-fydetab-psci-halt-system-off.patch must halt on kPEPanicRestartCPU instead of instant reboot")
+uct_patch = (dev / "patches/xnu-12377/25-rk3588-sctlr-uct.patch").read_text()
+if "SCTLR_OTHER" not in uct_patch:
+    sys.exit("FAIL: 25-rk3588-sctlr-uct.patch must patch SCTLR_OTHER (SCTLR_EXTRA is unused on xnu-12377)")
+ks_src = (dev / "package/KeyStoreProbe.cpp").read_text()
+if "native_aks_per_user_not_found(void) { return -1; }" not in ks_src or "native_aks_soft_screen_lock(void) { return -1; }" not in ks_src:
+    sys.exit("FAIL: KeyStoreProbe.cpp must return -1 for macOS 27.3 AKS defaults")
+esp_src = (dev / "scripts/pack-fydetab-macos-esp.sh").read_text()
+if '"cpumask", "1"' in esp_src or '"cpumask", "16"' not in esp_src:
+    sys.exit("FAIL: pack-fydetab-macos-esp.sh safe-1cpu must use cpumask=16 (boot CPU cpu4 bit 4)")
+
+print(f"PASS: eMMC disabled, no ADT interrupts, ASCII/CTRR/wdt/panic-halt/UCT/AKS/SDMMC invariants OK, default kernel_args={len(cmdline)}/880 bytes")
 
 # Verify fydeos-lan-flash-macos.sh dualboot merge helper (ordering after xnu-gui-log, [ui] upsert, idempotency, hotkeys 1-9)
 flasher_src = (dev / "scripts/fydeos-lan-flash-macos.sh").read_text(encoding="utf-8")
@@ -83,7 +114,7 @@ title = "macOS 27.3 (1 CPU Safe)"
 type = "xnu"
 path = "Payloads-macos27/kernel.macho"
 initrd = "Payloads-macos27/scratch-data.img"
-args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata smp=0 cpumask=1"
+args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata smp=0 cpumask=16"
 
 [[entry]]
 id = "macos-init-data"

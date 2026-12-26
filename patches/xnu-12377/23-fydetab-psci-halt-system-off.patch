@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
 index 9ba2b97..4c65aa3 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -335,6 +335,132 @@ IOPlatformExpert::getPhysicalRangeAllocator(void)
+@@ -335,6 +335,133 @@ IOPlatformExpert::getPhysicalRangeAllocator(void)
  
  int (*PE_halt_restart)(unsigned int type) = NULL;
  
@@ -16,6 +16,7 @@ index 9ba2b97..4c65aa3 100644
 +extern "C" int rk3588_rk806_read(uint8_t reg, uint8_t *value) __attribute__((weak_import));
 +extern "C" int rk3588_rk806_write(uint8_t reg, uint8_t value) __attribute__((weak_import));
 +extern "C" volatile int fydetab_halting_system __attribute__((weak_import));
++extern "C" bool console_mirror __attribute__((weak_import));
 +
 +static int
 +fydetab_pmic_read(uint8_t reg, uint8_t *val)
@@ -135,25 +136,44 @@ index 9ba2b97..4c65aa3 100644
  int
  IOPlatformExpert::haltRestart(unsigned int type)
  {
-@@ -363,6 +489,13 @@ IOPlatformExpert::haltRestart(unsigned int type)
+@@ -363,6 +490,29 @@ IOPlatformExpert::haltRestart(unsigned int type)
  	if (PE_halt_restart) {
  		return (*PE_halt_restart)(type);
  	} else {
 +#if defined(__arm64__)
 +		if (type == kPEHaltCPU) {
 +			(void)pe_psci_call(0x84000008ULL); /* SYSTEM_OFF */
-+		} else if (type == kPERestartCPU || type == kPEPanicRestartCPU) {
++		} else if (type == kPERestartCPU) {
 +			(void)pe_psci_call(0x84000009ULL); /* SYSTEM_RESET */
++		} else if (type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) {
++			if (&fydetab_halting_system && fydetab_halting_system) {
++				(void)pe_psci_call(0x84000008ULL); /* panic during RB_HALT -> power off */
++			}
++			unsigned panic_reboot = 0;
++			if ((debug_boot_arg & DB_REBOOT_ALWAYS) ||
++			    (PE_parse_boot_argn("panic-reboot", &panic_reboot, sizeof(panic_reboot)) && panic_reboot != 0)) {
++				(void)pe_psci_call(0x84000009ULL); /* explicit opt-in auto-reboot */
++			}
++			printf("\nfydetab: panic halted on screen (hold Power to reboot)\n");
++			if (&fydetab_klog_flush_now) {
++				fydetab_klog_flush_now();
++			}
++			for (;;) {
++				__asm__ volatile ("wfe");
++			}
 +		}
 +#endif
  		return -1;
  	}
  }
-@@ -1098,10 +1231,29 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
+@@ -1098,10 +1245,32 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
  			if (!panic_begin_called) {
  				panic_begin_called = TRUE;
  				IOCPURunPlatformPanicActions(type, details);
 +#if defined(__arm64__)
++				if (&console_mirror) {
++					console_mirror = true;
++				}
 +				if (&fydetab_klog_flush_now) {
 +					fydetab_klog_flush_now();
 +				}

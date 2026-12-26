@@ -67,8 +67,13 @@ uint32_t native_aks_lock_state(void) {
 int native_aks_ref_key_enabled(void) {
     static int cached = -2;
     if (cached == -2) {
-        unsigned value = 1;
-        cached = (PE_parse_boot_argn("aks-ref-key", &value, sizeof(value)) && value == 0) ? 0 : 1;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-refkey", &value, sizeof(value)) ||
+            PE_parse_boot_argn("aks-ref-key", &value, sizeof(value))) {
+            cached = value != 0 ? 1 : 0;
+        } else {
+            cached = -1; // Defer to NativeKeyStoreEvents XNU_TARGET_OS_OSX default (false)
+        }
     }
     return cached;
 }
@@ -210,8 +215,9 @@ void native_aks_call(uint32_t, int32_t) {
 }
 
 void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
-int native_aks_per_user_not_found(void) { return 0; }
-int native_aks_soft_screen_lock(void) { return 0; }
+// Return -1 to defer to NativeKeyStoreEvents XNU_TARGET_OS_OSX defaults (true) for macOS loginwindow / LocalAuthentication.
+int native_aks_per_user_not_found(void) { return -1; }
+int native_aks_soft_screen_lock(void) { return -1; }
 
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;

@@ -182,6 +182,24 @@ patch_once(
     'startcpu-clean-reset-data',
 )
 
+# 5. Set CPU number & initial state BEFORE ml_processor_register() (which on xnu-12377 immediately
+#    boots the secondary core via processor_boot() -> initCPU(true)), avoiding post-boot state clobber.
+patch_once(
+    '  perfmon_interrupt_handler_func pmi = nullptr;\n'
+    '  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);\n'
+    '  if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }\n'
+    '  setCPUNumber (info.log_id);\n'
+    '  armcpu_smp_step[logicalId] = 2;\n'
+    '  setCPUState (kIOCPUStateUninitalized);',
+    '  setCPUNumber (info.log_id);\n'
+    '  armcpu_smp_step[logicalId] = 2;\n'
+    '  setCPUState (kIOCPUStateUninitalized);\n'
+    '  perfmon_interrupt_handler_func pmi = nullptr;\n'
+    '  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);\n'
+    '  if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }',
+    'finish-secondary-order',
+)
+
 staged = out / 'ArmCpu.cpp'
 staged.write_text(text)
 
