@@ -45,7 +45,7 @@ if len(cmdline) >= 880:
     sys.exit(f"FAIL: board.toml default kernel_args is {len(cmdline)} bytes (>= 880 budget)")
 if not cmdline.isascii():
     sys.exit("FAIL: non-ASCII character in board.toml kernel_args!")
-for req in ("use_contiguous_hint=0", "wdt=-1", "debug=0x14e", "sw-pac=canonical"):
+for req in ("use_contiguous_hint=0", "wdt=-1", "debug=0x14e", "sw-pac=canonical", "sdmmc-boot-manifest=0"):
     if req not in args:
         sys.exit(f"FAIL: board.toml kernel_args missing required {req!r}")
 chosen_u32 = board.get("adt", {}).get("chosen", {}).get("u32", {})

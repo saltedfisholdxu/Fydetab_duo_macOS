@@ -100,6 +100,7 @@ kernel_args = [
   "boot-payload-release=1",
   "sdmmc=4",
   "sdmmc-gpt-part=macos_userdata",
+  "sdmmc-boot-manifest=0",
   "native-ufs-root=1",
   "native-ufs-root-noverify=1",
   "sheng-data-persist=2",
