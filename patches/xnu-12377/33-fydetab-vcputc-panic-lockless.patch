@@ -1,0 +1,29 @@
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1230,18 +1230,23 @@
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
+-	if (boot_progress_active()) { boot_progress_putc(c); return; }
++	const bool lockless = (kernel_debugger_entry_count > 0);
++	if (!lockless && boot_progress_active()) { boot_progress_putc(c); return; }
+ 	if (gc_initialized && gc_enabled) {
+-		VCPUTC_LOCK_LOCK();
++		if (!lockless) {
++			VCPUTC_LOCK_LOCK();
++		}
+ 		if (gc_enabled) {
+ 			gc_hide_cursor(gc_x, gc_y);
+ 			gc_putchar(c);
+ 			gc_show_cursor(gc_x, gc_y);
+ 		}
+ #if SCHED_HYGIENE_DEBUG
+ 		abandon_preemption_disable_measurement();
+ #endif /* SCHED_HYGIENE_DEBUG */
+-		VCPUTC_LOCK_UNLOCK();
++		if (!lockless) {
++			VCPUTC_LOCK_UNLOCK();
++		}
+ 	}
+ }
+ 

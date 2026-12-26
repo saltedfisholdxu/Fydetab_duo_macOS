@@ -87,8 +87,24 @@ if "native_aks_per_user_not_found(void) { return -1; }" not in ks_src or "native
 esp_src = (dev / "scripts/pack-fydetab-macos-esp.sh").read_text()
 if '"cpumask", "1"' in esp_src or '"cpumask", "16"' not in esp_src:
     sys.exit("FAIL: pack-fydetab-macos-esp.sh safe-1cpu must use cpumask=16 (boot CPU cpu4 bit 4)")
+series_lines = [l.strip() for l in (dev / "patches/xnu-12377/series").read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
+for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch"):
+    if req_patch not in series_lines:
+        sys.exit(f"FAIL: {req_patch} missing from patches/xnu-12377/series")
+wcomb_patch = (dev / "patches/xnu-12377/32-rk3588-wcomb-lower-dram.patch").read_text()
+if "0xF0000000ULL" not in wcomb_patch or "PMAP_MAP_BD_WCOMB" not in wcomb_patch or "VM_WIMG_WCOMB" not in wcomb_patch:
+    sys.exit("FAIL: 32-rk3588-wcomb-lower-dram.patch must cover both PMAP_MAP_BD_WCOMB and VM_WIMG_WCOMB for lower DRAM (< 0xF0000000)")
+vc_patch = (dev / "patches/xnu-12377/33-fydetab-vcputc-panic-lockless.patch").read_text()
+if "kernel_debugger_entry_count > 0" not in vc_patch or "VCPUTC_LOCK_LOCK()" not in vc_patch:
+    sys.exit("FAIL: 33-fydetab-vcputc-panic-lockless.patch must bypass VCPUTC_LOCK_LOCK when kernel_debugger_entry_count > 0")
+klog_patch = (dev / "patches/xnu-12377/29-fydetab-sdmmc-klog.patch").read_text()
+if "fydetab_klog_record(str, size)" not in klog_patch or "fydetab_klog_record(&c, 1)" not in klog_patch or "_cnputc(char c, bool poll)" in klog_patch:
+    sys.exit("FAIL: 29-fydetab-sdmmc-klog.patch must record in console_write & console_write_unbuffered (not post-ring _cnputc)")
+usb_src = (dev / "package/FydetabUsb/NativeUsb.cpp").read_text()
+if re.search(r"\b(bzero|memset)\s*\(", usb_src):
+    sys.exit("FAIL: package/FydetabUsb/NativeUsb.cpp must not call bzero/memset on DMA pools (use zeroDma to avoid dc zva)")
 
-print(f"PASS: eMMC disabled, no ADT interrupts, ASCII/CTRR/wdt/panic-halt/UCT/AKS/SDMMC invariants OK, default kernel_args={len(cmdline)}/880 bytes")
+print(f"PASS: eMMC disabled, no ADT interrupts, ASCII/CTRR/wdt/panic-halt/UCT/AKS/SDMMC/WCOMB/vcputc/klog/USB invariants OK, default kernel_args={len(cmdline)}/880 bytes")
 
 # Verify fydeos-lan-flash-macos.sh dualboot merge helper (ordering after xnu-gui-log, [ui] upsert, idempotency, hotkeys 1-9)
 flasher_src = (dev / "scripts/fydeos-lan-flash-macos.sh").read_text(encoding="utf-8")

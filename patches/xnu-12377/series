@@ -25,3 +25,5 @@
 29-fydetab-sdmmc-klog.patch
 30-linux-clang-ptrauth-compat.patch
 31-kernel-stack-shift.patch
+32-rk3588-wcomb-lower-dram.patch
+33-fydetab-vcputc-panic-lockless.patch

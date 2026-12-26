@@ -278,6 +278,14 @@ void releaseEhciToOhci(Host *h) {
          h->name[4], cmdBefore, rd(op + 0), cfBefore, rd(op + 0x10), rd(op + 0x11));
 }
 
+void zeroDma(volatile void *dst, size_t bytes) {
+  static_assert((kPoolBytes % sizeof(uint64_t)) == 0, "kPoolBytes must be 8-byte aligned");
+  volatile uint64_t *p = static_cast<volatile uint64_t *>(dst);
+  for (size_t i = 0; i < bytes / sizeof(uint64_t); ++i) {
+    p[i] = 0;
+  }
+}
+
 bool dmaAlloc(Host *h) {
   const uint64_t bouncePhys = 0x62000000ull + (h == &gHost1 ? 0x10000ull : 0);
   IOMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -306,7 +314,7 @@ bool dmaAlloc(Host *h) {
     mem->release();
     return false;
   }
-  bzero(virt, kPoolBytes);
+  zeroDma(virt, kPoolBytes);
   dmaFlush(virt, kPoolBytes);
   h->dma.virt = virt;
   h->dma.bus = static_cast<uint32_t>(bus);
@@ -353,7 +361,7 @@ bool startController(Host *h) {
     printf("fydetab-usb: %s HCR reset failed\n", h->name);
     return false;
   }
-  bzero(h->dma.virt, kPoolBytes);
+  zeroDma(h->dma.virt, kPoolBytes);
   volatile OhciEd *ed = edAt(h, kOffCtrlEd);
   const uint32_t dummy = busAt(h, kOffCtrlTd + 0x30);
   ed->flags = kEdSkip;

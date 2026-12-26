@@ -1,0 +1,87 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1954,6 +1954,22 @@
+ }
+ #endif /* XNU_MONITOR */
+ 
++/*
++ * RK3588S / multi-bank ARM64 boards split LPDDR4X across a lower bank
++ * (< 0xF0000000, below SoC MMIO at 0xF0000000..0xFFFFFFFF) and an upper bank
++ * starting at gDramBase (0x100000000). Lower-bank DRAM backs the UEFI GOP
++ * framebuffer (0xE6C20000) and 32-bit DMA bounce pools (0x62000000/0x62100000);
++ * downgrading VM_WIMG_WCOMB / PMAP_MAP_BD_WCOMB there to Device-GRE (MAIR 0x0C)
++ * causes synchronous Alignment Faults on dc zva (bzero) and unaligned stores.
++ * Keep Normal Non-Cacheable (CACHE_ATTRINDX_WRITECOMB / MAIR 0x44) for both
++ * upper and lower DRAM banks while preserving Device-GRE for MMIO >= 0xF0000000.
++ */
++static inline bool
++pmap_wcomb_is_dram(uint64_t pa)
++{
++	return is_dram_addr(pa) || (pa < 0xF0000000ULL);
++}
++
+ vm_map_address_t
+ pmap_map_bd_with_options(
+ 	vm_map_address_t virt,
+@@ -1976,9 +1992,9 @@
+ 		panic("%s: gDramBase/gDramSize not initialized", __func__);
+ 	}
+ 
+-	const bool first_page_is_dram = is_dram_addr(start);
++	const bool first_page_is_dram = pmap_wcomb_is_dram(start);
+ 	for (vm_offset_t pa = start + PAGE_SIZE; pa < end; pa += PAGE_SIZE) {
+-		if (first_page_is_dram != is_dram_addr(pa)) {
++		if (first_page_is_dram != pmap_wcomb_is_dram(pa)) {
+ 			panic("%s: range crosses DRAM boundary. First inconsistent page 0x%lx %s DRAM",
+ 			    __func__, pa, first_page_is_dram ? "is not" : "is");
+ 		}
+@@ -1986,7 +2002,7 @@
+ 
+ 	switch (options & PMAP_MAP_BD_MASK) {
+ 	case PMAP_MAP_BD_WCOMB:
+-		if (is_dram_addr(start)) {
++		if (pmap_wcomb_is_dram(start)) {
+ 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -6129,7 +6145,7 @@
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		if (is_dram_addr(pa)) {
++		if (pmap_wcomb_is_dram(pa)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+--- a/osfmk/arm64/sptm/pmap/pmap.c
++++ b/osfmk/arm64/sptm/pmap/pmap.c
+@@ -1395,9 +1395,9 @@
+ 		panic("%s: gDramBase/gDramSize not initialized", __func__);
+ 	}
+ 
+-	bool first_page_is_dram = is_dram_addr(start);
++	bool first_page_is_dram = (is_dram_addr(start) || ((uint64_t)start < 0xF0000000ULL));
+ 	for (vm_offset_t pa = start + PAGE_SIZE; pa < end; pa += PAGE_SIZE) {
+-		if (first_page_is_dram != is_dram_addr(pa)) {
++		if (first_page_is_dram != (is_dram_addr(pa) || ((uint64_t)pa < 0xF0000000ULL))) {
+ 			panic("%s: range crosses DRAM boundary. First inconsistent page 0x%lx %s DRAM",
+ 			    __func__, pa, first_page_is_dram ? "is not" : "is");
+ 		}
+@@ -1405,7 +1405,7 @@
+ 
+ 	switch (options & PMAP_MAP_BD_MASK) {
+ 	case PMAP_MAP_BD_WCOMB:
+-		if (is_dram_addr(start)) {
++		if (is_dram_addr(start) || ((uint64_t)start < 0xF0000000ULL)) {
+ 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -6563,7 +6563,7 @@
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_WCOMB:
+-		if (is_dram_addr(pa)) {
++		if (is_dram_addr(pa) || ((uint64_t)pa < 0xF0000000ULL)) {
+ 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
