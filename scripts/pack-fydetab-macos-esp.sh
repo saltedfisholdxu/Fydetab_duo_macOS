@@ -5,8 +5,10 @@
 #   Gate 1: All required Payloads/* files present & non-empty in FAT32 ESP + valid NGPUADD2 bootshim.
 #   Gate 2: payload.json cryptographic SHA-256 matches swpac kernel, owner trustcache, Data seed, and bootshim.
 #   Gate 3: ADT carries fyde,fydetab-duo, Mac17,11 identity, PackedRAMDisk, owned-memory-outside, and &emmc disabled.
-#   Gate 4: Every unixnu.toml entry has len(args) < 1000 bytes, references Payloads/kernel.macho & scratch-data.img,
-#           and carries SW-PAC + macos_userdata partition selection.
+#   Gate 4: Every unixnu.toml entry has len(args) < 1000 bytes (including confirm_args),
+#           carries [ui] (oc-like/auto/scale=5/logo=true) with zero-clipping VisibleRows on 1600x2560 & 2560x1600,
+#           references Payloads/kernel.macho & scratch-data.img, carries SW-PAC + macos_userdata,
+#           and dualboot-entries.toml passes Gate D compatibility checks.
 set -euo pipefail
 
 DEVICE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -94,7 +96,6 @@ def replace_arg(line: str, key: str, val: str) -> str:
     return " ".join(out)
 
 safe_args = replace_arg(replace_arg(base_args, "smp", "0"), "cpumask", "1")
-init_args = base_args + " data-reset=1"
 
 new_toml = f'''version = 1
 [boot]
@@ -102,6 +103,11 @@ timeout = 8
 default = "macos-gui"
 [kits]
 autoload = false
+[ui]
+theme = "oc-like"
+layout = "auto"
+scale = 5
+logo = true
 [[entry]]
 id = "macos-gui"
 title = "macOS 27.3 (SW-PAC)"
@@ -186,10 +192,10 @@ print("  Wrote standalone unixnu.toml and dual-boot overlay:", dual_dir)
 PY
 
 echo "== [3/3] Running 4-Gate Hard Verification on $PAYLOAD_IMG =="
-python3 - "$PAYLOAD_IMG" "$PAYLOAD_JSON" "$KERNEL_SWPAC" "$TRUST_CACHE" "$DATA_RAMDISK" "$BOOTSHIM_ADDON" <<'PY'
-import hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
+python3 - "$PAYLOAD_IMG" "$PAYLOAD_JSON" "$KERNEL_SWPAC" "$TRUST_CACHE" "$DATA_RAMDISK" "$BOOTSHIM_ADDON" "$DUALBOOT_DIR" <<'PY'
+import hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, tomllib
 
-payload_img, payload_json, kernel_macho, trust_cache, data_ramdisk, gpu_addon = sys.argv[1:7]
+payload_img, payload_json, kernel_macho, trust_cache, data_ramdisk, gpu_addon, dualboot_dir = sys.argv[1:8]
 
 def sha256(path):
     h = hashlib.sha256()
@@ -254,34 +260,127 @@ with tempfile.TemporaryDirectory() as td:
             raise SystemExit(f"FATAL [Gate 3]: missing required ADT token {tok!r}")
 print("  [PASS Gate 3] kernel.macho.adt verified (fyde,fydetab-duo, PackedRAMDisk, vmm-present, lower-bank RAM adoption)")
 
-# Gate 4: unixnu.toml schema (version=1, [boot], type="xnu", ASCII titles, cmdline < 1000B)
+# Gate 4: unixnu.toml schema (version=1, [boot], [ui] zero-clipping, type="xnu", ASCII titles, cmdline < 1000B)
+#         + dualboot-entries.toml Gate D compatibility verification
+def max_visible_rows_oc_like(w: int, h: int, ui: dict) -> int:
+    # Exact C-integer mirror of UniXNUPkg/Library/UniXNULib/UiOcLike.c:1031-1155
+    layout = ui.get("layout", "auto")
+    portrait_below = int(ui.get("portrait_below", 800))
+    if layout == "portrait":
+        portrait = True
+    elif layout == "landscape":
+        portrait = False
+    else:
+        portrait = (w * 1000) < (portrait_below * h)
+    cfg_scale = int(ui.get("scale", 0))
+    if portrait:
+        margin = w // 14
+        s = cfg_scale if cfg_scale > 0 else max(2, w // 240)
+        card_w = w - 2 * margin
+    else:
+        s = cfg_scale if cfg_scale > 0 else max(2, h // 360)
+        card_w = (w * 56) // 100
+    fs = (s - 2) if s >= 4 else max(1, s - 1)
+    err_s = max(1, (fs + 1) // 2)
+    ch = 7 * s
+    fch = 7 * fs
+    row_h = 14 * s
+    word_block = max(2, card_w // 125)
+    logo_h = (5 * word_block) if bool(ui.get("logo", True)) else ch
+    header_h = logo_h if portrait else max(logo_h, ch)
+    sub_gap = (fch // 2) if portrait else 0
+    status0_h = fch if portrait else 0
+    card_gap = pad_top = pad_bot = ch // 2 + 3 * s
+    meta_h = fch + 2 * s
+    foot_gap = fch
+    body_h = 16 * err_s
+    footer_block_h = (7 * s + 7 * fs) + (max(fch, body_h) + 2 * fs) + (fch // 2) + body_h + fch
+    ver_reserve = 2 * fch
+    fixed_h = header_h + sub_gap + status0_h + card_gap + pad_top + 5 * s + meta_h + pad_bot + foot_gap + footer_block_h + ver_reserve
+    return max(1, (h - fixed_h - ch) // row_h) if h > fixed_h + ch else 1
+
 toml_text = mtool("mtype", "-i", payload_img, "::/EFI/UniXNU/unixnu.toml").stdout.decode("utf-8")
-if not re.search(r'(?m)^version\s*=\s*1\s*$', toml_text):
-    raise SystemExit("FATAL [Gate 4]: unixnu.toml missing 'version = 1'")
-if not re.search(r'(?m)^\[boot\]\s*$', toml_text):
-    raise SystemExit("FATAL [Gate 4]: unixnu.toml missing '[boot]' table")
-if any(ord(ch) >= 0x80 for ch in toml_text):
+if not toml_text.isascii():
     raise SystemExit("FATAL [Gate 4]: unixnu.toml contains non-ASCII characters (UniXNUAsciiToUnicode requires ASCII)")
-blocks = re.split(r"(?m)^(?=\[\[entry\]\])", toml_text)[1:]
-max_len = 0
-ids = []
-for b in blocks:
-    eid = re.search(r'(?m)^id\s*=\s*"([^"]+)"', b).group(1)
-    etype = re.search(r'(?m)^type\s*=\s*"([^"]+)"', b).group(1)
-    ids.append(eid)
-    if etype == "action":
-        continue
-    if etype != "xnu":
-        raise SystemExit(f"FATAL [Gate 4]: entry {eid} has invalid type {etype!r} (expected 'xnu')")
-    args = re.search(r'(?m)^args\s*=\s*"([^"]+)"', b).group(1)
-    n = len(args.encode("utf-8"))
-    max_len = max(max_len, n)
+parsed = tomllib.loads(toml_text)
+if parsed.get("version") != 1:
+    raise SystemExit(f"FATAL [Gate 4]: unixnu.toml version={parsed.get('version')!r} != 1")
+boot = parsed.get("boot")
+if not isinstance(boot, dict):
+    raise SystemExit("FATAL [Gate 4]: unixnu.toml missing '[boot]' table")
+ui = parsed.get("ui")
+if not isinstance(ui, dict):
+    raise SystemExit("FATAL [Gate 4]: unixnu.toml missing '[ui]' table")
+expected_ui = {"theme": "oc-like", "layout": "auto", "scale": 5, "logo": True}
+for k, v in expected_ui.items():
+    if ui.get(k) != v:
+        raise SystemExit(f"FATAL [Gate 4]: unixnu.toml [ui].{k}={ui.get(k)!r}, expected {v!r}")
+entries = parsed.get("entry") or []
+ids = [e.get("id") for e in entries]
+if boot.get("default") != "macos-gui" or "macos-gui" not in ids:
+    raise SystemExit(f"FATAL [Gate 4]: invalid [boot].default={boot.get('default')!r} for entries={ids}")
+max_rows_portrait = max_visible_rows_oc_like(1600, 2560, ui)
+max_rows_landscape = max_visible_rows_oc_like(2560, 1600, ui)
+if len(entries) > max_rows_portrait or len(entries) > max_rows_landscape:
+    raise SystemExit(
+        f"FATAL [Gate 4]: menu clipping detected! entries={len(entries)}, "
+        f"MaxRows(1600x2560)={max_rows_portrait}, MaxRows(2560x1600)={max_rows_landscape}"
+    )
+if 12 > max_rows_portrait or 12 > max_rows_landscape:
+    raise SystemExit(
+        f"FATAL [Gate 4]: [ui] clips 12-entry dual-boot menu! "
+        f"MaxRows(1600x2560)={max_rows_portrait}, MaxRows(2560x1600)={max_rows_landscape}"
+    )
+
+def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
+    eid = e.get("id")
+    if e.get("type") != "xnu":
+        raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} has invalid type {e.get('type')!r} (expected 'xnu')")
+    if e.get("path") != f"{expected_prefix}/kernel.macho" or e.get("initrd") != f"{expected_prefix}/scratch-data.img":
+        raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} path/initrd mismatch: {e.get('path')!r}, {e.get('initrd')!r}")
+    args = e.get("args") or ""
+    n = len(args.encode("ascii"))
     if n >= 1000:
-        raise SystemExit(f"FATAL [Gate 4]: entry {eid} args len {n} >= 1000")
+        raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} args len {n} >= 1000")
+    for extra in (e.get("confirm_args") or []):
+        eff = len(f"{args} {extra}".encode("ascii"))
+        n = max(n, eff)
+        if eff >= 1000:
+            raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} confirmed args len {eff} >= 1000")
     for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "apfs-boot-shim=1", "acm_fastsim=1"):
         if req_arg not in args:
-            raise SystemExit(f"FATAL [Gate 4]: entry {eid} missing required boot-arg {req_arg!r}")
-print(f"  [PASS Gate 4] unixnu.toml verified (version=1, [boot], type=xnu, ASCII): entries={ids}, max_args={max_len}/999 bytes")
+            raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing required boot-arg {req_arg!r}")
+    if eid == "macos-init-data":
+        if not e.get("confirm") or not e.get("confirm_titles") or not e.get("confirm_args"):
+            raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing confirm/confirm_titles/confirm_args")
+    return n
+
+max_len = 0
+for e in entries:
+    if e.get("type") == "action":
+        continue
+    max_len = max(max_len, check_macos_xnu_entry(e, "Payloads", "standalone"))
+
+# Verify dualboot-entries.toml compatibility with merge-dualboot-esp.py Gate D
+dual_toml_path = os.path.join(dualboot_dir, "dualboot-entries.toml")
+dual_raw = open(dual_toml_path, "r", encoding="utf-8").read()
+if not dual_raw.isascii():
+    raise SystemExit("FATAL [Gate 4]: dualboot-entries.toml contains non-ASCII characters")
+if "# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---" not in dual_raw or "# --- END Fydetab Duo macOS 27.3 Dual-Boot ---" not in dual_raw:
+    raise SystemExit("FATAL [Gate 4]: dualboot-entries.toml missing BEGIN/END markers")
+dual_parsed = tomllib.loads("version = 1\n" + dual_raw)
+dual_entries = dual_parsed.get("entry") or []
+dual_ids = [e.get("id") for e in dual_entries]
+if dual_ids != ["macos-gui", "macos-safe-1cpu", "macos-init-data"]:
+    raise SystemExit(f"FATAL [Gate 4]: dualboot-entries.toml IDs={dual_ids!r} != ['macos-gui', 'macos-safe-1cpu', 'macos-init-data']")
+for e in dual_entries:
+    max_len = max(max_len, check_macos_xnu_entry(e, "Payloads-macos27", "dualboot"))
+
+print(
+    f"  [PASS Gate 4] unixnu.toml + dualboot-entries.toml verified "
+    f"(version=1, [ui]=oc-like/auto/scale=5/logo=true, MaxRows=29@1600x2560 & 16@2560x1600, "
+    f"entries={ids} [{len(entries)}<={max_rows_portrait}], max_args={max_len}/999 bytes)"
+)
 print(f"  [MACOS ESP SHA256] {sha256(payload_img)}")
 PY
 
@@ -297,5 +396,55 @@ if [ "$PUBLISH" = "1" ]; then
   cp -f "$DATA_RAMDISK" "$ARTIFACTS_DIR/macos-data-64g.dbr"
   cp -f "$DEVICE/scripts/fydeos-lan-flash-macos.sh" "$ARTIFACTS_DIR/fydeos-lan-flash-macos.sh"
   chmod +x "$ARTIFACTS_DIR/fydeos-lan-flash-macos.sh"
+  python3 - "$ARTIFACTS_DIR" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+
+art = Path(sys.argv[1])
+fast_files = [
+    "kernel.swpac.macho",
+    "macos-data-64g.dbr",
+    "macos-bootshim.addon",
+    "macos-owner-trust.bundle",
+    "macos-esp.img",
+    "fydeos-lan-flash-macos.sh",
+    "dualboot-macos27/dualboot-entries.toml",
+    "dualboot-macos27/Payloads-macos27/kernel.macho",
+    "dualboot-macos27/Payloads-macos27/kernel.macho.adt",
+    "dualboot-macos27/Payloads-macos27/kernel.macho.trustcache",
+    "dualboot-macos27/Payloads-macos27/kernel.macho.gpuaddon",
+    "dualboot-macos27/Payloads-macos27/scratch-data.img",
+]
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+userdata_hash = None
+sums_path = art / "SHA256SUMS.txt"
+if sums_path.is_file():
+    for line in sums_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[1] == "macos-userdata.img" and len(parts[0]) == 64:
+            userdata_hash = parts[0]
+            break
+if not userdata_hash and (art / "macos-userdata.json").is_file():
+    try:
+        userdata_hash = json.loads((art / "macos-userdata.json").read_text(encoding="utf-8")).get("image_sha256")
+    except Exception:
+        userdata_hash = None
+
+lines = [f"{sha256_file(art / rel)}  {rel}" for rel in fast_files]
+if userdata_hash and (art / "macos-userdata.img").is_file():
+    lines.append(f"{userdata_hash}  macos-userdata.img")
+
+tmp = art / f".SHA256SUMS.txt.tmp.{os.getpid()}"
+tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+os.replace(tmp, sums_path)
+print(f"  [SHA256SUMS] Refreshed {sums_path} ({len(lines)} entries, macos-userdata.img preserved={bool(userdata_hash)})")
+PY
   echo "== Published verified macOS 27.3 artifacts to $ARTIFACTS_DIR =="
 fi

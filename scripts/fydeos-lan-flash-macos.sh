@@ -19,7 +19,7 @@ MODE="${2:-dualboot}"
 EXTRA="${3:-latest}"
 
 exec python3 - "$BASE_URL" "$MODE" "$EXTRA" <<'PY'
-import datetime, glob, os, shutil, struct, subprocess, sys, tempfile, time, urllib.request, uuid, zlib
+import datetime, glob, os, re, shutil, struct, subprocess, sys, tempfile, time, urllib.request, uuid, zlib
 
 base_url = sys.argv[1].rstrip("/")
 mode = sys.argv[2]
@@ -155,6 +155,73 @@ def update_gpt_preserve_ipados(fd):
     os.fsync(fd.fileno())
 
 
+# --- BEGIN dualboot TOML helper ---
+DUALBOOT_BEGIN_MARK = "# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---"
+DUALBOOT_END_MARK = "# --- END Fydetab Duo macOS 27.3 Dual-Boot ---"
+DUALBOOT_UI_SETTINGS = (
+    ("theme", '"oc-like"'),
+    ("layout", '"auto"'),
+    ("scale", "5"),
+    ("logo", "true"),
+)
+
+
+def upsert_ui_table(text: str) -> str:
+    m_ui = re.search(r"(?ms)^\[ui\]\s*$(.*?)(?=^\[|\Z)", text)
+    if m_ui:
+        body = m_ui.group(1)
+        for key, val in DUALBOOT_UI_SETTINGS:
+            body, n = re.subn(rf"(?m)^{key}\s*=.*$", f"{key} = {val}", body)
+            if not n:
+                body = body.rstrip("\n") + f"\n{key} = {val}\n"
+        body = body.rstrip("\n") + "\n"
+        return text[: m_ui.start(1)] + body + text[m_ui.end(1) :]
+    ui_block = "[ui]\n" + "\n".join(f"{k} = {v}" for k, v in DUALBOOT_UI_SETTINGS) + "\n"
+    m_entry = re.search(r"(?m)^\[\[entry\]\]", text)
+    if m_entry:
+        return text[: m_entry.start()].rstrip("\n") + "\n" + ui_block + text[m_entry.start() :]
+    return text.rstrip("\n") + "\n" + ui_block
+
+
+def merge_dualboot_toml(existing: str, snippet: str) -> str:
+    cleaned = existing
+    if DUALBOOT_BEGIN_MARK in cleaned and DUALBOOT_END_MARK in cleaned:
+        s_idx = cleaned.index(DUALBOOT_BEGIN_MARK)
+        e_idx = cleaned.index(DUALBOOT_END_MARK) + len(DUALBOOT_END_MARK)
+        cleaned = (cleaned[:s_idx].rstrip() + "\n\n" + cleaned[e_idx:].lstrip()).strip() + "\n"
+    else:
+        old_mark = "# --- Added by Fydetab Duo macOS 27.3 Dual-Boot"
+        if old_mark in cleaned:
+            cleaned = cleaned[: cleaned.index(old_mark)].rstrip() + "\n"
+
+    cleaned = upsert_ui_table(cleaned)
+    snippet_clean = snippet.strip() + "\n"
+
+    # Match merge-dualboot-esp.py: insert macOS entries right after xnu-gui-log so they land in
+    # hotkey slots 3..5 (1 Down-Arrow press from default iPadOS) with zero clipping under [ui].
+    head, *blocks = re.split(r"(?m)^(?=\[\[entry\]\])", cleaned)
+    ids = []
+    for b in blocks:
+        m = re.search(r'(?m)^id\s*=\s*"([^"]+)"', b)
+        ids.append(m.group(1) if m else "")
+    if "xnu-gui-log" in ids:
+        idx = ids.index("xnu-gui-log") + 1
+        blocks[idx - 1] = blocks[idx - 1].rstrip() + "\n\n"
+        tail = "".join(blocks[idx:])
+        merged = head + "".join(blocks[:idx]) + snippet_clean + ("\n" + tail if tail else "")
+    else:
+        m_action = re.search(r'(?m)^\[\[entry\]\]\s*\nid\s*=\s*"(reset|shutdown)"', cleaned)
+        if m_action:
+            merged = cleaned[: m_action.start()].rstrip() + "\n\n" + snippet_clean + "\n" + cleaned[m_action.start() :]
+        else:
+            merged = cleaned.rstrip() + "\n\n" + snippet_clean
+
+    if any(ord(ch) >= 0x80 for ch in merged):
+        raise ValueError("Merged unixnu.toml contains non-ASCII characters")
+    return merged
+# --- END dualboot TOML helper ---
+
+
 if mode == "log":
     with open(dev, "rb") as fd:
         fd.seek(LOG_FIRST_LBA * 512)
@@ -236,29 +303,26 @@ elif mode == "dualboot":
             toml_path = os.path.join(mnt, "EFI", "UniXNU", "unixnu.toml")
             existing = open(toml_path, "r", encoding="utf-8").read() if os.path.exists(toml_path) else ""
             with urllib.request.urlopen(f"{base_url}/dualboot-macos27/dualboot-entries.toml", timeout=30) as resp:
-                snippet = resp.read().decode("utf-8").strip() + "\n"
-            # Strip any previous macOS dual-boot block cleanly (idempotent re-flash)
-            b_mark = "# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---"
-            e_mark = "# --- END Fydetab Duo macOS 27.3 Dual-Boot ---"
-            if b_mark in existing and e_mark in existing:
-                s_idx = existing.index(b_mark)
-                e_idx = existing.index(e_mark) + len(e_mark)
-                existing = (existing[:s_idx].rstrip() + "\n\n" + existing[e_idx:].lstrip()).strip() + "\n"
-            else:
-                old_mark = "# --- Added by Fydetab Duo macOS 27.3 Dual-Boot"
-                if old_mark in existing:
-                    existing = existing[: existing.index(old_mark)].rstrip() + "\n"
-            # Insert macOS entries cleanly right before Restart/Power off action entries if present
-            import re
-            m_action = re.search(r'(?m)^\[\[entry\]\]\s*\nid\s*=\s*"(reset|shutdown)"', existing)
-            if m_action:
-                merged = existing[: m_action.start()].rstrip() + "\n\n" + snippet + "\n" + existing[m_action.start() :]
-            else:
-                merged = existing.rstrip() + "\n\n" + snippet
-            with open(toml_path, "w", encoding="utf-8") as out:
+                snippet = resp.read().decode("utf-8")
+            merged = merge_dualboot_toml(existing, snippet)
+            try:
+                import tomllib
+            except ImportError:
+                tomllib = None
+            if tomllib is not None:
+                parsed = tomllib.loads(merged)
+                m_ids = [e.get("id") for e in (parsed.get("entry") or [])]
+                for req_id in ("macos-gui", "macos-safe-1cpu", "macos-init-data"):
+                    if req_id not in m_ids:
+                        raise RuntimeError(f"Merged unixnu.toml missing {req_id!r} (got {m_ids})")
+            tmp_toml = toml_path + ".tmp"
+            with open(tmp_toml, "w", encoding="utf-8") as out:
                 out.write(merged)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp_toml, toml_path)
             subprocess.run(["sync"], check=True)
-            print("DONE: Dual-boot Payloads-macos27 + unixnu.toml entries installed! iPadOS remains default.", flush=True)
+            print("DONE: Dual-boot Payloads-macos27 + unified [ui] + unixnu.toml entries installed right after xnu-gui-log! iPadOS remains default.", flush=True)
         finally:
             subprocess.run(["umount", mnt], check=True)
     flush_sd()

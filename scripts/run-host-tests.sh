@@ -58,6 +58,121 @@ if i_owner < 0 or i_ready < 0 or i_owner > i_ready:
     sys.exit(f"FAIL: race invariant violated in NativeSdmmc::start(): gFydetabStoreOwner ({i_owner}) must precede native_emmc_ready ({i_ready})")
 
 print(f"PASS: eMMC disabled, no ADT interrupts, ASCII EFI strings, store-before-ready order OK, default kernel_args={len(cmdline)}/880 bytes")
+
+# Verify fydeos-lan-flash-macos.sh dualboot merge helper (ordering after xnu-gui-log, [ui] upsert, idempotency, hotkeys 1-9)
+flasher_src = (dev / "scripts/fydeos-lan-flash-macos.sh").read_text(encoding="utf-8")
+m_helper = re.search(r"# --- BEGIN dualboot TOML helper ---\n(.*?)# --- END dualboot TOML helper ---", flasher_src, re.S)
+if not m_helper:
+    sys.exit("FAIL: dualboot TOML helper markers missing from scripts/fydeos-lan-flash-macos.sh")
+ns = {"re": re}
+exec(m_helper.group(1), ns)
+merge_fn = ns["merge_dualboot_toml"]
+
+sample_snippet = """# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---
+[[entry]]
+id = "macos-gui"
+title = "macOS 27.3 (SW-PAC)"
+type = "xnu"
+path = "Payloads-macos27/kernel.macho"
+initrd = "Payloads-macos27/scratch-data.img"
+args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata"
+
+[[entry]]
+id = "macos-safe-1cpu"
+title = "macOS 27.3 (1 CPU Safe)"
+type = "xnu"
+path = "Payloads-macos27/kernel.macho"
+initrd = "Payloads-macos27/scratch-data.img"
+args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata smp=0 cpumask=1"
+
+[[entry]]
+id = "macos-init-data"
+title = "macOS 27.3 (Reset Data)"
+confirm = "Erase macOS Data on macos_userdata and re-seed? (iPadOS is untouched)"
+confirm_titles = ["Reset macOS Data and boot"]
+confirm_args = ["data-reset=1"]
+type = "xnu"
+path = "Payloads-macos27/kernel.macho"
+initrd = "Payloads-macos27/scratch-data.img"
+args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata"
+# --- END Fydetab Duo macOS 27.3 Dual-Boot ---
+"""
+
+legacy_ipados = """version = 1
+[boot]
+timeout = 8
+default = "xnu-gui-log"
+[kits]
+autoload = false
+[[entry]]
+id = "xnu"
+title = "UniXNU Fydetab Duo"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "-v"
+[[entry]]
+id = "xnu-gui-log"
+title = "iPadOS (GUI + Log)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "-v"
+[[entry]]
+id = "xnu-diag"
+title = "iPadOS (Diag Audio)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "-v"
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"
+"""
+
+m1 = merge_fn(legacy_ipados, sample_snippet)
+p1 = tomllib.loads(m1)
+ids1 = [e["id"] for e in p1["entry"]]
+if p1["boot"]["default"] != "xnu-gui-log":
+    sys.exit(f"FAIL: dualboot merge clobbered default: {p1['boot']!r}")
+if p1.get("ui") != {"theme": "oc-like", "layout": "auto", "scale": 5, "logo": True}:
+    sys.exit(f"FAIL: dualboot merge unexpected [ui]: {p1.get('ui')!r}")
+if ids1 != ["xnu", "xnu-gui-log", "macos-gui", "macos-safe-1cpu", "macos-init-data", "xnu-diag", "reset", "shutdown"]:
+    sys.exit(f"FAIL: dualboot merge wrong entry order: {ids1!r}")
+for mac_id in ("macos-gui", "macos-safe-1cpu", "macos-init-data"):
+    slot = ids1.index(mac_id) + 1
+    if slot > 9:
+        sys.exit(f"FAIL: {mac_id} landed at slot {slot} (>9 hotkey limit)")
+
+# Idempotent re-merge check
+m2 = merge_fn(m1, sample_snippet)
+if m2 != m1:
+    sys.exit("FAIL: dualboot merge is not idempotent on second run")
+
+# Preserve extra [ui] keys (e.g. Phase B rotate = 90) while enforcing Phase A keys
+phase_b_ipados = legacy_ipados.replace(
+    "[kits]\nautoload = false\n",
+    '[kits]\nautoload = false\n[ui]\ntheme = "default"\nscale = 3\nrotate = 90\ntitle = "Fydetab Duo"\n',
+)
+p3 = tomllib.loads(merge_fn(phase_b_ipados, sample_snippet))
+if p3.get("ui") != {"theme": "oc-like", "layout": "auto", "scale": 5, "logo": True, "rotate": 90, "title": "Fydetab Duo"}:
+    sys.exit(f"FAIL: dualboot merge failed to preserve extra [ui] keys: {p3.get('ui')!r}")
+
+# Fallback insertion before reset/shutdown when xnu-gui-log absent
+no_gui_ipados = legacy_ipados.replace('id = "xnu-gui-log"', 'id = "xnu-other"')
+p4 = tomllib.loads(merge_fn(no_gui_ipados, sample_snippet))
+ids4 = [e["id"] for e in p4["entry"]]
+if ids4[-5:] != ["macos-gui", "macos-safe-1cpu", "macos-init-data", "reset", "shutdown"]:
+    sys.exit(f"FAIL: dualboot merge fallback order wrong: {ids4!r}")
+
+print(f"PASS: fydeos-lan-flash-macos.sh dualboot merge verified (order={ids1[:5]}, idempotent, [ui] upsert + extra-key preservation)")
 PY
 
 echo "== [6/7] Darwin Mach-O inline asm ';' guardrail =="
