@@ -482,6 +482,34 @@ nld_patches = [
         '''        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);''',
         '''        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);''',
     ),
+    (
+        "declare fydetab_vop_bind_request for per-request Mali fence tracking",
+        '''extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);''',
+        '''extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display,uint32_t swapID,uint64_t time1,uint64_t time2);
+extern "C" void fydetab_vop_bind_request(const void *request);''',
+    ),
+    (
+        "bind request pointer and allow backend fence on scaled frames in gpuWrote()",
+        '''        const bool useBackendFence=dpuOps && dpuOps->querySurfaceFences && (slot!=nullptr);''',
+        '''        const bool useBackendFence=dpuOps && dpuOps->querySurfaceFences;''',
+    ),
+    (
+        "pass active swap request to FydetabVopDirect before querySurfaceFences()",
+        '''        if(useBackendFence) {
+            native_dpu::SurfaceKey key={slot->physical,slot->midPhysical,slot->lastPhysical,slot->iova,
+                slot->memory?uint32_t((slot->memory->getLength()+4095)/4096):0u,slot->used};
+            uint32_t bStatus=0;
+            known=dpuOps->querySurfaceFences(dpuOps->context,&key,1u,&submitted,&retired,&bStatus);''',
+        '''        if(useBackendFence) {
+            fydetab_vop_bind_request(request);
+            native_dpu::SurfaceKey key={};
+            if(slot) {
+                key={slot->physical,slot->midPhysical,slot->lastPhysical,slot->iova,
+                    slot->memory?uint32_t((slot->memory->getLength()+4095)/4096):0u,slot->used,slot->anchorPhysical};
+            }
+            uint32_t bStatus=0;
+            known=dpuOps->querySurfaceFences(dpuOps->context,slot?&key:nullptr,slot?1u:0u,&submitted,&retired,&bStatus);''',
+    ),
 ]
 for label, old, new in nld_patches:
     require(nld_src_text.count(old) == 1, f"NativeLegacyDisplay board patch failed ({label}): count={nld_src_text.count(old)}")

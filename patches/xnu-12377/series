@@ -29,3 +29,5 @@
 33-fydetab-vcputc-panic-lockless.patch
 34-fydetab-mali-gpu-bundle.patch
 35-fydetab-cons-ops-index-writable.patch
+36-fydetab-panic-klog-flush.patch
+37-fydetab-range-file-backed.patch

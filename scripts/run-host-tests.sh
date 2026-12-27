@@ -97,7 +97,7 @@ esp_src = (dev / "scripts/pack-fydetab-macos-esp.sh").read_text()
 if '"cpumask", "1"' in esp_src or '"cpumask", "16"' not in esp_src:
     sys.exit("FAIL: pack-fydetab-macos-esp.sh safe-1cpu must use cpumask=16 (boot CPU cpu4 bit 4)")
 series_lines = [l.strip() for l in (dev / "patches/xnu-12377/series").read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
-for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch", "35-fydetab-cons-ops-index-writable.patch"):
+for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch", "35-fydetab-cons-ops-index-writable.patch", "36-fydetab-panic-klog-flush.patch", "37-fydetab-range-file-backed.patch"):
     if req_patch not in series_lines:
         sys.exit(f"FAIL: {req_patch} missing from patches/xnu-12377/series")
 wcomb_patch = (dev / "patches/xnu-12377/32-rk3588-wcomb-lower-dram.patch").read_text()
@@ -136,12 +136,29 @@ mali_src = (dev / "package/Mali/Mali.cpp").read_text()
 if "unsigned mib = 1280;" not in mali_src or "kPoolMax = 768" not in mali_src:
     sys.exit("FAIL: Mali.cpp must default FYDETAB_MACOS27 BO pool to 1280 MiB (kPoolMax=768)")
 vop_src = (dev / "package/FydetabVopDirect/FydetabVopDirect.cpp").read_text()
-if "fydetab_vop_dpu_backend_init" not in vop_src or "fydetab_vop_panic_show_console" not in vop_src:
-    sys.exit("FAIL: FydetabVopDirect.cpp must provide fydetab_vop_dpu_backend_init and fydetab_vop_panic_show_console")
+if "fydetab_vop_dpu_backend_init" not in vop_src or "fydetab_vop_panic_show_console" not in vop_src or "fydetab_vop_note_swap" not in vop_src or "fydetab_vop_bind_request" not in vop_src:
+    sys.exit("FAIL: FydetabVopDirect.cpp must provide dpu backend, panic console restore, and per-request swap fence hooks")
+if "mappingSerial != vopFenceSerial" in vop_src:
+    sys.exit("FAIL: FydetabVopDirect.cpp must NOT key fence state on mutable DirectSlot::used (mappingSerial)")
+if "static inline boolean_t evb10_range_is_file_backed" in mali_src or "extern \"C\" boolean_t evb10_range_is_file_backed" not in mali_src:
+    sys.exit("FAIL: Mali.cpp must link strong evb10_range_is_file_backed from XNU (not stubbed to 0)")
+if "postFlush = 1;" not in mali_src:
+    sys.exit("FAIL: Mali.cpp must default mali-postflush=1 on FYDETAB_MACOS27 for non-coherent VOP2 direct scanout")
+sdmmc_host_h = (dev / "package/Rk3588Sdmmc/SdmmcHost.h").read_text()
+if "dmaEnabled_ = false;" not in sdmmc_host_h or "multiBlock_ = false;" not in sdmmc_host_h:
+    sys.exit("FAIL: SdmmcHost.h panicResetBus() must force 1-block PIO (dmaEnabled_=false, multiBlock_=false)")
+if "commitSlotHeader(pos + rawBytes)" not in sdmmc_src:
+    sys.exit("FAIL: NativeSdmmc.cpp flushKlogNow() must commit FYDESLT1 header incrementally per chunk in panic context")
+panic_flush_patch = (dev / "patches/xnu-12377/36-fydetab-panic-klog-flush.patch").read_text()
+if "panic_spin_forever" not in panic_flush_patch or "paniclog_flush" not in panic_flush_patch or "fydetab_klog_flush_now" not in panic_flush_patch:
+    sys.exit("FAIL: 36-fydetab-panic-klog-flush.patch must hook debug.c panic string, nested panic, panic_spin_forever, and model_dep.c paniclog_flush")
+file_backed_patch = (dev / "patches/xnu-12377/37-fydetab-range-file-backed.patch").read_text()
+if "evb10_range_is_file_backed(" not in file_backed_patch or "vnode_pager_lookup_vnode(" not in file_backed_patch:
+    sys.exit("FAIL: 37-fydetab-range-file-backed.patch must implement evb10_range_is_file_backed via vnode_pager_lookup_vnode")
 if "fydetab_vop_panic_show_console" not in halt_patch:
     sys.exit("FAIL: 23-fydetab-psci-halt-system-off.patch must restore VOP2 console on kPEPanicBegin")
-if "kIOMapWriteCombineCache" not in disp_py or "unsigned v=0;PE_parse_boot_argn(kArg,&v,sizeof v);" not in disp_py:
-    sys.exit("FAIL: build-fydetab-display.py must map bootMapping Write-Combine and default legacy-relbuf-info=0")
+if "kIOMapWriteCombineCache" not in disp_py or "unsigned v=0;PE_parse_boot_argn(kArg,&v,sizeof v);" not in disp_py or "fydetab_vop_bind_request(request)" not in disp_py:
+    sys.exit("FAIL: build-fydetab-display.py must map bootMapping Write-Combine, default legacy-relbuf-info=0, and bind request in gpuWrote()")
 
 print(f"PASS: eMMC disabled, no ADT interrupts, ASCII/CTRR/wdt/panic-halt/UCT/AKS/SDMMC/WCOMB/vcputc/klog/USB/HID/VOP2/Mali invariants OK, default kernel_args={len(cmdline)}/880 bytes")
 
@@ -333,8 +350,12 @@ EOF
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/LinkStubs.c" "$TMP/test-link-stubs.c" -o "$TMP/test-link-stubs"
 "$TMP/test-link-stubs"
 
-echo "== [8/8] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
+echo "== [8/9] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror "$DEVICE/package/FydetabUsb/tests/test-usb-hid-host.cpp" -o "$TMP/test-usb-hid"
 "$TMP/test-usb-hid"
 
-echo "ALL 8 HOST TEST SUITES & GUARDRAILS PASSED!"
+echo "== [9/9] test-vop-fence-host.cpp (VOP2 direct-scanout Mali fence state machine, ASan+UBSan) =="
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined "$DEVICE/package/FydetabVopDirect/tests/test-vop-fence-host.cpp" -o "$TMP/test-vop-fence"
+"$TMP/test-vop-fence"
+
+echo "ALL 9 HOST TEST SUITES & GUARDRAILS PASSED!"

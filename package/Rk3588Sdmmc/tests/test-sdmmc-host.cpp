@@ -319,14 +319,19 @@ int main() {
   assert(host.readBlocks(200, 2, readback) == sdmmc::kOk);
   assert(memcmp(pattern, readback, sizeof(pattern)) == 0);
 
-  // Panic bus takeover: reset IDMAC + CMD12 abort + PIO write to aux (FYDELOG2) window succeeds cleanly.
+  // Panic bus takeover: forces 1-block PIO (disables IDMAC & multiBlock), resets FIFO/DMA,
+  // sends CMD12 abort, and writes cleanly to aux (FYDELOG2) window even if DMA was active.
+  host.setMultiBlock(true);
+  host.setDma(true);
+  assert(host.dmaEnabled());
   assert(host.setAuxWriteRange(220, 225));
-  uint8_t panicLog[512];
+  uint8_t panicLog[512 * 2];
   memset(panicLog, 0xa5, sizeof(panicLog));
   host.panicResetBus();
-  assert(host.writeBlocks(220, 1, panicLog) == sdmmc::kOk);
-  uint8_t panicRead[512] = {};
-  assert(host.readBlocks(220, 1, panicRead) == sdmmc::kOk);
+  assert(!host.dmaEnabled());
+  assert(host.writeBlocks(220, 2, panicLog) == sdmmc::kOk);
+  uint8_t panicRead[512 * 2] = {};
+  assert(host.readBlocks(220, 2, panicRead) == sdmmc::kOk);
   assert(memcmp(panicLog, panicRead, sizeof(panicLog)) == 0);
   host.clearAuxWriteRange();
 

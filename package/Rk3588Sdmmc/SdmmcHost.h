@@ -499,10 +499,13 @@ class Host {
   }
 
   // Panic-context bus takeover when another CPU halted mid-transfer while holding NativeSdmmc::gate.
-  // Aborts any in-flight IDMAC/PIO transfer without logging (avoiding console_write recursion),
-  // resets controller FIFO/DMA, sends CMD12 STOP_TRANSMISSION, and waits for TRAN state.
+  // Forces deterministic 1-block polled PIO (disabling IDMAC & multi-block CMD25), aborts any
+  // in-flight transfer without logging (avoiding console_write recursion), resets controller
+  // FIFO/DMA, sends CMD12 STOP_TRANSMISSION, and waits for TRAN state.
   void panicResetBus() {
     if (!plat_ || !regs_ || !ready_) return;
+    dmaEnabled_ = false;
+    multiBlock_ = false;
     stopIdmac();
     uint32_t resp[4] = {};
     (void)sendCmd(12, 0, kCmdRespExpect | kCmdCheckCrc | kCmdStopAbort, resp);

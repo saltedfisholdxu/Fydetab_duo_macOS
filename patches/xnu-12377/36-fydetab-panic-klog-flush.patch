@@ -1,0 +1,70 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -277,6 +277,9 @@ void panic_spin_forever(void) __dead2;
+ void panic_stackshot_release_lock(void);
+ extern void PE_panic_hook(const char*);
+ extern int sync_internal(void);
++#if defined(__arm64__)
++extern void fydetab_klog_flush_now(void) __attribute__((weak_import));
++#endif
+ 
+ #define NESTEDDEBUGGERENTRYMAX 5
+ static TUNABLE(unsigned int, max_debugger_entry_count, "nested_panic_max",
+@@ -871,6 +874,11 @@ handle_nested_panic:
+ #pragma clang diagnostic pop
+ 			printf("\n<end nested panic string>\n");
+ 		}
++#if defined(__arm64__)
++		if (&fydetab_klog_flush_now) {
++			fydetab_klog_flush_now();
++		}
++#endif
+ 	}
+ 
+ 	// Stage 1 bailout
+@@ -1369,7 +1377,12 @@ panic_spin_forever(void)
+ /* We rely on this symbol being visible in the debugger for triage automation */
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++#if defined(__arm64__)
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++#endif
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+@@ -1509,6 +1522,11 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ #pragma clang diagnostic pop
+ 		}
+ 		paniclog_append_noflush("\n");
++#if defined(__arm64__)
++		if (&fydetab_klog_flush_now) {
++			fydetab_klog_flush_now();
++		}
++#endif
+ 	}
+ #if defined(__x86_64__)
+ 	else if (((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -1012,9 +1012,18 @@ SavePanicInfo(
+ 	paniclog_flush();
+ }
+ 
++#if defined(__arm64__)
++extern void fydetab_klog_flush_now(void) __attribute__((weak_import));
++#endif
++
+ void
+ paniclog_flush()
+ {
++#if defined(__arm64__)
++	if (&fydetab_klog_flush_now) {
++		fydetab_klog_flush_now();
++	}
++#endif
+ 	unsigned int panicbuf_length = 0;
+ 
+ 	panicbuf_length = (unsigned int)(debug_buf_ptr - gPanicBase);

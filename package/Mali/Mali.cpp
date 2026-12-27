@@ -48,7 +48,8 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 // Avoid N_WEAK_DEF functions on arm64e -fixup_chains (XnuPrelink rejects weak chained imports).
 extern "C" IOReturn native_gop_handoff_call(uint32_t, task_t, const void *, size_t, void *, size_t);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
-static inline boolean_t evb10_range_is_file_backed(task_t, uint64_t, uint64_t) { return 0; }
+// Strong definition in patches/xnu-12377/37-fydetab-range-file-backed.patch (osfmk/kern/bsd_kern.c).
+extern "C" boolean_t evb10_range_is_file_backed(task_t, uint64_t, uint64_t);
 extern "C" void native_mali_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeMaliAccelerator.cpp");
 extern "C" IOService *native_mali_accelerator_allocate(void);
 extern "C" unsigned native_mali_accelerator_instance_size(void);
@@ -1805,7 +1806,15 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
   // syncobj says the job is done. The panel's scanout (the VOP) and the CPU read memory, not the GPU's caches, and Panthor's own job end has no
   // flush of its own: the last megabyte or two of a render target can still sit in the L2 when the job "completes".
   static unsigned postFlush = 99;
-  if (postFlush == 99) { postFlush = 0; PE_parse_boot_argn("mali-postflush", &postFlush, sizeof postFlush); }
+  if (postFlush == 99) {
+#if defined(FYDETAB_MACOS27)
+    // Default ON for non-coherent RK3588 VOP2 direct scanout so idle/static frames flush Mali L2/LSC to DRAM.
+    postFlush = 1;
+#else
+    postFlush = 0;
+#endif
+    PE_parse_boot_argn("mali-postflush", &postFlush, sizeof postFlush);
+  }
   const uint64_t zeroReg = addrReg - 1;
   uint64_t instrs[kJobSlots] = {};
   unsigned n = 0;

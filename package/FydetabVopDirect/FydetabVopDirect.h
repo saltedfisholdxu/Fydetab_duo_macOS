@@ -20,6 +20,8 @@ extern "C" {
 
 // [0] 1=ok 2=failed; [1]/[2] MMU STATUS after init; [3] remaps; [4] zap wait timeouts.
 extern volatile uint32_t evb10_vop_direct_stats[8];
+// [0] arrivedBusy [1] waitedFlips [2] doneFlips [3] timeouts [4] contentions [5] maxWaitUs
+extern volatile uint32_t evb10_vop_fence_stats[6];
 
 bool evb10_vop_direct_init(void);
 uint32_t evb10_vop_direct_map(unsigned slot, const uint64_t *pages, unsigned count);
@@ -30,6 +32,8 @@ void evb10_vop_direct_check(uint32_t iova);
 bool fydetab_vop_dpu_backend_init(void);
 void fydetab_vop_console_toggle(void);
 void fydetab_vop_panic_show_console(void);
+void fydetab_vop_note_swap(const void *request);
+void fydetab_vop_bind_request(const void *request);
 
 #ifdef __cplusplus
 }

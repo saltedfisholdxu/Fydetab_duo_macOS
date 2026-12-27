@@ -31,7 +31,9 @@ extern "C" volatile uint32_t fydetab_mali_bo_live __attribute__((weak_import));
 extern "C" volatile uint64_t fydetab_mali_bo_bytes __attribute__((weak_import));
 extern "C" uint64_t fydetab_klog_flushed_bytes(void) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern "C" volatile uint32_t evb10_vop_fence_stats[6] __attribute__((weak_import));
 extern "C" bool fydetab_vop_dpu_backend_init(void) __attribute__((weak_import));
+extern "C" void fydetab_vop_note_swap(const void *request) __attribute__((weak_import));
 
 // Board probes & drivers linked into kernel.macho
 extern "C" {
@@ -136,8 +138,14 @@ void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uin
 void native_legacy_swap_stage(unsigned) {}
 void native_legacy_vsync_observed(unsigned, unsigned) {}
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
-    if (accepted) native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
-    else native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
+    if (accepted) {
+        native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
+        // Snapshot in-flight WindowServer Mali queues at swap arrival (before kickOnce())
+        // so VOP2 direct scanout waits for THIS swap's GPU work, not later swaps.
+        if (request && &fydetab_vop_note_swap) fydetab_vop_note_swap(request);
+    } else {
+        native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
+    }
     const uint32_t n = __atomic_add_fetch(&native_legacy_swap_validation_calls, 1u, __ATOMIC_RELAXED);
     native_legacy_swap_validation_result = accepted;
     native_legacy_swap_validation_reason = reason;
@@ -275,7 +283,9 @@ static void fydetabHeartbeatThread(void *, wait_result_t) {
     for (;;) {
         IOSleep(periodMs);
         const uint32_t xfers = __atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED);
-        if (!keep && xfers > 0) {
+        const uint32_t vopFlips = (&native_legacy_direct) ? native_legacy_direct[0] : 0u;
+        if (!keep && (xfers > 0 || vopFlips > 0)) {
+            if (&console_mirror) console_mirror = false;
             thread_terminate(current_thread());
             return;
         }
@@ -286,10 +296,13 @@ static void fydetabHeartbeatThread(void *, wait_result_t) {
         const uint32_t boLive = (&fydetab_mali_bo_live) ? __atomic_load_n(&fydetab_mali_bo_live, __ATOMIC_RELAXED) : 0u;
         const uint64_t boMib = (&fydetab_mali_bo_bytes) ? (__atomic_load_n(&fydetab_mali_bo_bytes, __ATOMIC_RELAXED) >> 20) : 0ull;
         const uint64_t klogBytes = (&fydetab_klog_flushed_bytes) ? fydetab_klog_flushed_bytes() : 0ull;
-        const uint32_t vopFlips = (&native_legacy_direct) ? native_legacy_direct[0] : 0u;
         const uint32_t vopSlots = (&native_legacy_direct) ? native_legacy_direct[1] : 0u;
+        const uint32_t vopLate = (&native_legacy_direct) ? native_legacy_direct[3] : 0u;
         const uint32_t vopFb = (&native_legacy_direct) ? native_legacy_direct[7] : 0u;
-        printf("[fydetab +%llus] disp(val=%u/%u xfer=%u ret=%u vop=%u/%u fb=%u) mali(sub=%llu bo=%u/%lluM) klog=%lluB\n",
+        const uint32_t fWait = (&evb10_vop_fence_stats) ? evb10_vop_fence_stats[1] : 0u;
+        const uint32_t fTo = (&evb10_vop_fence_stats) ? evb10_vop_fence_stats[3] : 0u;
+        const uint32_t fMaxUs = (&evb10_vop_fence_stats) ? evb10_vop_fence_stats[5] : 0u;
+        printf("[fydetab +%llus] disp(val=%u/%u xfer=%u ret=%u vop=%u/%u fb=%u late=%u fw=%u/%uus to=%u) mali(sub=%llu bo=%u/%lluM) klog=%lluB\n",
                static_cast<unsigned long long>(secs),
                static_cast<unsigned>(native_legacy_swap_accepted_count),
                static_cast<unsigned>(native_legacy_swap_rejected_count),
@@ -298,6 +311,10 @@ static void fydetabHeartbeatThread(void *, wait_result_t) {
                static_cast<unsigned>(vopFlips),
                static_cast<unsigned>(vopSlots),
                static_cast<unsigned>(vopFb),
+               static_cast<unsigned>(vopLate),
+               static_cast<unsigned>(fWait),
+               static_cast<unsigned>(fMaxUs),
+               static_cast<unsigned>(fTo),
                static_cast<unsigned long long>(subs),
                static_cast<unsigned>(boLive),
                static_cast<unsigned long long>(boMib),

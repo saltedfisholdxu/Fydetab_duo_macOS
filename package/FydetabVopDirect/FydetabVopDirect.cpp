@@ -5,7 +5,9 @@
 //   2. Automatic Esmart0..3 + VP2/VP3 detection from live UEFI VOP2 registers (MST == video.v_baseAddr, DSP_IF_EN bit 20 MIPI0_MUX),
 //      overridable via rk3588-vop-esmart / rk3588-vop-vp.
 #include "FydetabVopDirect.h"
+#include "VopFenceState.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
@@ -22,6 +24,7 @@ extern "C" void flush_dcache64(unsigned long long addr, unsigned count, int phys
 extern "C" bool mali_clean_caches(void);
 extern "C" int mali_fence_take(uint64_t *entries, unsigned cap);
 extern "C" int mali_fence_done(const uint64_t *entries, unsigned count);
+extern "C" void mali_fence_describe(const uint64_t *entries, unsigned count);
 extern "C" uint64_t evb10_fb_base;
 extern "C" uint32_t evb10_fb_row;
 extern "C" int (*evb10_direct_pixel_hook)(uint64_t byteOffset, uint32_t *value);
@@ -45,8 +48,11 @@ IOBufferMemoryDescriptor *vopTables;
 uint32_t *vopDt, *vopPt;
 uint64_t vopTablesPhys;
 bool vopDirectReady, vopDirectTried;
-uint32_t vopWinMst, vopWinVir, vopCommit;
+uint32_t vopWinMst, vopWinVir, vopCommit, vopVpLineReg;
 uint32_t vopFlipIova, vopFlipStride, vopShownIova, vopShownStride;
+bool vopFlipSameIova = false, vopFlipSawLineMove = false;
+uint32_t vopFlipStartLine = 0;
+uint64_t vopFlipStartAbs = 0;
 volatile bool vopConsoleView = false;
 bool vopConsoleToggleAllowed = false;
 uint32_t vopSavedGuiIova = 0, vopSavedGuiStride = 0;
@@ -112,6 +118,8 @@ void selectWindow(void) {
 	vopWinMst = kEsmart0Mst + esmart * 0x200;
 	vopWinVir = kEsmart0Vir + esmart * 0x200;
 	vopCommit = cfgDoneForVp(vp);
+	// RK3588 VOP2 live scanline registers (bits 28:16): VP2 = 0x68, VP3 = 0x6c.
+	vopVpLineReg = (vp == 2u) ? 0x68u : (vp == 3u) ? 0x6cu : 0u;
 	printf("fydetab: vop-direct: IF_EN=%08x gop=%08x -> Esmart%u(%s) MST %#x VIR %#x VP%u(%s) cfg_done %#x\n",
 		ifEn, gopBase, esmart, forcedEsmart ? "arg" : (foundExact ? "match" : "auto"),
 		vopWinMst, vopWinVir, vp, forcedVp ? "arg" : "auto", vopCommit);
@@ -122,6 +130,7 @@ static int vopDirectPixel(uint64_t byteOffset, uint32_t *value);
 } // namespace
 
 volatile uint32_t evb10_vop_direct_stats[8];
+volatile uint32_t evb10_vop_fence_stats[6];
 volatile uint32_t evb10_vop_check[8];
 volatile uint64_t evb10_vop_check_at;
 
@@ -260,8 +269,13 @@ extern "C" void evb10_vop_direct_flip(uint32_t iova, uint32_t stride) {
 	if (vopConsoleView) {
 		vopFlipIova = iova;
 		vopFlipStride = stride;
+		vopFlipSameIova = false;
 		return;
 	}
+	vopFlipSameIova = (iova != 0u && iova == vopShownIova);
+	vopFlipSawLineMove = false;
+	vopFlipStartAbs = mach_absolute_time();
+	vopFlipStartLine = vopVpLineReg ? ((vopRead(vopVpLineReg) >> 16) & 0x1fffu) : 0u;
 	vopWrite(vopWinMst, iova);
 	vopWrite(vopWinVir, stride / 4);
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -276,9 +290,27 @@ extern "C" bool evb10_vop_direct_latched(void) {
 	if (vopConsoleView) {
 		vopShownStride = vopFlipStride;
 		vopShownIova = vopFlipIova;
+		vopFlipSameIova = false;
 		return true;
 	}
-	const bool latched = vopRead(vopWinMst) == vopFlipIova;
+	bool latched = false;
+	if (vopFlipSameIova) {
+		// When WindowServer flips the same IOSurface twice in a row, the active MST register
+		// already equals vopFlipIova before VSync. Wait for VP2/VP3 scanline wrap (or 17 ms
+		// fallback) so the flip retires at a real VBlank boundary rather than at 500 us.
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - vopFlipStartAbs, &ns);
+		if (vopVpLineReg) {
+			const uint32_t curLine = (vopRead(vopVpLineReg) >> 16) & 0x1fffu;
+			if (curLine != vopFlipStartLine) vopFlipSawLineMove = true;
+			latched = (vopFlipSawLineMove && curLine < vopFlipStartLine) || (ns >= 17000000ULL);
+		} else {
+			latched = (ns >= 17000000ULL);
+		}
+		if (latched) vopFlipSameIova = false;
+	} else {
+		latched = (vopRead(vopWinMst) == vopFlipIova);
+	}
 	if (latched) {
 		vopShownStride = vopFlipStride;
 		vopShownIova = vopFlipIova;
@@ -335,12 +367,18 @@ namespace {
 
 uint32_t vopPanelW = 0, vopPanelH = 0;
 bool vopFenceEnabled = true;
-bool vopFenceArmed = false;
-uint32_t vopFenceGen = 1;
-uint32_t vopFenceCount = 0;
-uint32_t vopFenceIova = 0;
-uint64_t vopFenceSerial = 0;
-uint64_t vopFenceEntries[16 * 3];
+IOSimpleLock *vopFenceRingLock = nullptr;
+fydetab_vop::FenceTracker vopFenceTracker;
+
+void mirrorFenceStats(void) {
+	const auto &s = vopFenceTracker.stats();
+	evb10_vop_fence_stats[0] = s.arrivedBusy;
+	evb10_vop_fence_stats[1] = s.waitedFlips;
+	evb10_vop_fence_stats[2] = s.doneFlips;
+	evb10_vop_fence_stats[3] = s.timeouts;
+	evb10_vop_fence_stats[4] = s.contentions;
+	evb10_vop_fence_stats[5] = s.maxWaitUs;
+}
 
 bool vopDpuStart(void *, uint32_t width, uint32_t height, uint32_t) {
 	vopPanelW = width;
@@ -348,10 +386,16 @@ bool vopDpuStart(void *, uint32_t width, uint32_t height, uint32_t) {
 	unsigned fence = 1;
 	PE_parse_boot_argn("rk3588-vop-fence", &fence, sizeof(fence));
 	vopFenceEnabled = (fence != 0);
+	if (!vopFenceRingLock) vopFenceRingLock = IOSimpleLockAlloc();
+	vopFenceTracker.reset();
+	mirrorFenceStats();
 	return evb10_vop_direct_init();
 }
 
-void vopDpuStop(void *) {}
+void vopDpuStop(void *) {
+	vopFenceTracker.reset();
+	mirrorFenceStats();
+}
 
 bool vopDpuCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t count) {
 	if (!vopDirectReady || !layers || count != 1u) return false;
@@ -375,57 +419,26 @@ bool vopDpuPollLatched(void *, uint64_t *outConfirmAbs) {
 	return latched;
 }
 
-bool vopDpuQuerySurfaceFences(void *, const native_dpu::SurfaceKey *keys, uint32_t count,
+bool vopDpuQuerySurfaceFences(void *, const native_dpu::SurfaceKey *, uint32_t,
                               uint32_t *issued, uint32_t *retired, uint32_t *status) {
-	if (!vopFenceEnabled || !keys || !count) {
-		if (issued) *issued = vopFenceGen;
-		if (retired) *retired = vopFenceGen;
-		if (status) *status = native_dpu::kFenceReadyGlobal;
-		return true;
-	}
-	// If NativeLegacyDisplay moved to a different swap surface while a previous fence was pending,
-	// retake a fresh Mali queue snapshot so a newer swap never retires on an older snapshot.
-	if (vopFenceArmed && (keys[0].iova != vopFenceIova || keys[0].mappingSerial != vopFenceSerial)) {
-		vopFenceArmed = false;
-	}
-	if (!vopFenceArmed) {
-		const int n = mali_fence_take(vopFenceEntries, 16);
-		if (n == -1) {
-			if (status) *status = native_dpu::kFenceLockContended;
-			return false;
-		}
-		if (n == 0) {
-			if (issued) *issued = vopFenceGen;
-			if (retired) *retired = vopFenceGen;
-			if (status) *status = native_dpu::kFenceReadyGlobal;
-			return true;
-		}
-		vopFenceCount = (n < 0) ? ~0u : static_cast<uint32_t>(n);
-		vopFenceIova = keys[0].iova;
-		vopFenceSerial = keys[0].mappingSerial;
-		vopFenceArmed = true;
-		++vopFenceGen;
-		if (issued) *issued = vopFenceGen;
-		if (retired) *retired = vopFenceGen - 1u;
-		if (status) *status = native_dpu::kFenceReadyGlobal;
-		return true;
-	}
-	const int done = mali_fence_done(vopFenceEntries, vopFenceCount);
-	if (done == -1) {
-		if (status) *status = native_dpu::kFenceLockContended;
-		return false;
-	}
-	if (done == 1) {
-		vopFenceArmed = false;
-		if (issued) *issued = vopFenceGen;
-		if (retired) *retired = vopFenceGen;
-		if (status) *status = native_dpu::kFenceReadyGlobal;
-		return true;
-	}
-	if (issued) *issued = vopFenceGen;
-	if (retired) *retired = vopFenceGen - 1u;
-	if (status) *status = native_dpu::kFenceReadyGlobal;
-	return true;
+	uint64_t nowNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	auto lockRing = []() {
+		if (vopFenceRingLock) IOSimpleLockLock(vopFenceRingLock);
+	};
+	auto unlockRing = []() {
+		if (vopFenceRingLock) IOSimpleLockUnlock(vopFenceRingLock);
+	};
+	const bool ok = vopFenceTracker.query(
+		vopFenceEnabled, nowNs,
+		native_dpu::kFenceReadyGlobal, native_dpu::kFenceLockContended,
+		issued, retired, status,
+		lockRing, unlockRing,
+		[](uint64_t *entries, unsigned cap) { return mali_fence_take(entries, cap); },
+		[](const uint64_t *entries, unsigned count) { return mali_fence_done(entries, count); },
+		[](const uint64_t *entries, unsigned count) { mali_fence_describe(entries, count); });
+	mirrorFenceStats();
+	return ok;
 }
 
 static const NativeDpuBackendOps gFydetabVopDpuOps = {
@@ -451,6 +464,23 @@ static const NativeDpuBackendOps gFydetabVopDpuOps = {
 
 } // namespace
 
+extern "C" void fydetab_vop_note_swap(const void *request) {
+	if (!vopDirectReady || !vopFenceEnabled || !request || !vopFenceRingLock) return;
+	uint64_t entries[fydetab_vop::kFenceCap * 3] = {};
+	const int n = mali_fence_take(entries, fydetab_vop::kFenceCap);
+	const bool taken = (n != -1);
+	const uint32_t count = (n == -2) ? ~0u : (n > 0 ? static_cast<uint32_t>(n) : 0u);
+	vopFenceTracker.recordSwap(
+		request, taken, count, entries,
+		[]() { IOSimpleLockLock(vopFenceRingLock); },
+		[]() { IOSimpleLockUnlock(vopFenceRingLock); });
+	mirrorFenceStats();
+}
+
+extern "C" void fydetab_vop_bind_request(const void *request) {
+	vopFenceTracker.bindRequest(request);
+}
+
 extern "C" bool fydetab_vop_dpu_backend_init(void) {
 	unsigned direct = 1;
 	PE_parse_boot_argn("rk3588-vop-direct", &direct, sizeof(direct));
@@ -458,6 +488,7 @@ extern "C" bool fydetab_vop_dpu_backend_init(void) {
 		printf("fydetab: vop-direct: disabled by boot-arg (rk3588-vop-direct=0)\n");
 		return false;
 	}
+	if (!vopFenceRingLock) vopFenceRingLock = IOSimpleLockAlloc();
 	if (!evb10_vop_direct_init()) return false;
 	if (&native_dpu_register_backend && native_dpu_register_backend(&gFydetabVopDpuOps) == 0) {
 		__atomic_store_n(&native_ufs_dpu_state, 0x80000000u, __ATOMIC_RELEASE);
@@ -468,6 +499,8 @@ extern "C" bool fydetab_vop_dpu_backend_init(void) {
 	return false;
 }
 #else
+extern "C" void fydetab_vop_note_swap(const void *) {}
+extern "C" void fydetab_vop_bind_request(const void *) {}
 extern "C" bool fydetab_vop_dpu_backend_init(void) { return false; }
 #endif
 

@@ -337,16 +337,16 @@ class NativeSdmmc : public IOService {
     if (!gate) return kIOReturnNotReady;
     bool locked = false;
     if (tryLockOnly || forcePanic) {
-      const unsigned maxMs = forcePanic ? 50u : 200u;
+      const unsigned maxMs = forcePanic ? 5u : 200u;
       for (unsigned i = 0; i < maxMs; ++i) {
         if (IOLockTryLock(gate)) { locked = true; break; }
         IODelay(1000);
       }
       if (!locked && !forcePanic) return kIOReturnBusy;
-      if (!locked && forcePanic) {
-        static bool panicBusResetDone = false;
-        if (!panicBusResetDone) {
-          panicBusResetDone = true;
+      if (forcePanic) {
+        // Always switch DW-MSHC into clean 1-block polled PIO on panic takeover (even if gate
+        // was unlocked, another CPU could have left IDMAC or FIFO dirty, or DMA may be unsafe).
+        if (!locked || host.dmaEnabled()) {
           host.panicResetBus();
         }
       }
@@ -354,7 +354,11 @@ class NativeSdmmc : public IOService {
       IOLockLock(gate);
       locked = true;
     }
-    const int result = host.writeBlocks(lba, count, in);
+    int result = host.writeBlocks(lba, count, in);
+    if (result != sdmmc::kOk && forcePanic) {
+      host.panicResetBus();
+      result = host.writeBlocks(lba, count, in);
+    }
     native_emmc_write_calls = native_emmc_write_calls + 1;
     native_emmc_write_blocks = host.stats.writeBlocks;
     native_emmc_write_us = host.stats.writeUs;
@@ -1480,7 +1484,7 @@ void NativeSdmmc::flushKlogNow(bool shuttingDown) {
   if (!gKlogScratch || !gKlogRingSize || !gKlogSlotLba) return;
   const bool inPanic = shuttingDown && &kernel_debugger_entry_count && (kernel_debugger_entry_count > 0);
   if (shuttingDown) {
-    const unsigned maxWait = inPanic ? 50u : 200u;
+    const unsigned maxWait = inPanic ? 5u : 200u;
     for (unsigned wait = 0; wait < maxWait; ++wait) {
       if (__atomic_exchange_n(&gKlogInFlush, 1, __ATOMIC_ACQ_REL) == 0) goto acquired;
       IODelay(1000);
@@ -1502,6 +1506,18 @@ acquired:
     if (startByte < oldestAvail) {
       startByte = (oldestAvail + sdmmc::kBlockBytes - 1u) & ~static_cast<uint64_t>(sdmmc::kBlockBytes - 1u);
     }
+    auto commitSlotHeader = [&](uint64_t committedBytes) {
+      gKlogFlushed = committedBytes;
+      alignas(8) uint8_t hdrBlk[sdmmc::kBlockBytes];
+      clock_sec_t calSec = 0;
+      clock_usec_t calUsec = 0;
+      if (!inPanic) {
+        clock_get_calendar_microtime(&calSec, &calUsec);
+      }
+      encodeLogSlotHdr(hdrBlk, gKlogBootSeq, gKlogFlushed, nowUs() / 1000000ull, static_cast<uint64_t>(calSec));
+      (void)writeBlocks(gKlogSlotLba, 1, hdrBlk, shuttingDown, inPanic);
+      (void)flush(shuttingDown, inPanic);
+    };
     bool writeOk = true;
     for (uint64_t pos = startByte; pos < head && writeOk; pos += kLogFlushChunk) {
       const uint64_t rawBytes = (head - pos > kLogFlushChunk) ? kLogFlushChunk : (head - pos);
@@ -1514,19 +1530,14 @@ acquired:
       if (writeBlocks(gKlogSlotLba + 1u + (pos / sdmmc::kBlockBytes), sectors, gKlogScratch, shuttingDown, inPanic) !=
           kIOReturnSuccess) {
         writeOk = false;
+      } else if (inPanic) {
+        // In panic context commit FYDESLT1 header incrementally after each chunk so a later
+        // chunk error can never discard earlier panic lines already written to SD.
+        commitSlotHeader(pos + rawBytes);
       }
     }
-    if (writeOk) {
-      gKlogFlushed = head;
-      alignas(8) uint8_t hdrBlk[sdmmc::kBlockBytes];
-      clock_sec_t calSec = 0;
-      clock_usec_t calUsec = 0;
-      if (!inPanic) {
-        clock_get_calendar_microtime(&calSec, &calUsec);
-      }
-      encodeLogSlotHdr(hdrBlk, gKlogBootSeq, gKlogFlushed, nowUs() / 1000000ull, static_cast<uint64_t>(calSec));
-      (void)writeBlocks(gKlogSlotLba, 1, hdrBlk, shuttingDown, inPanic);
-      (void)flush(shuttingDown, inPanic);
+    if (writeOk && !inPanic) {
+      commitSlotHeader(head);
     }
   }
   __atomic_store_n(&gKlogInFlush, 0, __ATOMIC_RELEASE);

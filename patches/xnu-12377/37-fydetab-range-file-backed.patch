@@ -1,0 +1,74 @@
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108..968300b 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -23418,3 +23418,69 @@ vm_map_maybe_serial_id(vm_map_t maybe_vm_map)
+ {
+ 	return maybe_vm_map != NULL ? maybe_vm_map->serial_id : VM_MAP_SERIAL_NONE;
+ }
++
++/*
++ * Used by package/Mali/Mali.cpp (boCreateHost): reports whether any page in [ptr, ptr + size)
++ * of `task` is backed by a vnode pager (or shadow of one). Pinning file-backed pages in a GPU
++ * host BO holds the vm_object activity count, causing vm_object_destroy() in the render server
++ * or newly launched desktop apps (Finder/Dock/WallpaperAgent at login) to deadlock/panic when
++ * unmapping unlinked/terminated asset files. Mali copies such pages instead of pinning them.
++ */
++extern vm_map_t get_task_map_reference(task_t task);
++boolean_t evb10_range_is_file_backed(task_t task, uint64_t ptr, uint64_t size);
++
++boolean_t
++evb10_range_is_file_backed(task_t task, uint64_t ptr, uint64_t size)
++{
++	vm_map_t map;
++	vm_map_offset_t addr = (vm_map_offset_t)ptr;
++	const vm_map_offset_t end = (vm_map_offset_t)(ptr + size);
++	boolean_t backed = FALSE;
++
++	if (task == TASK_NULL || size == 0 || end < addr) {
++		return FALSE;
++	}
++	map = get_task_map_reference(task);
++	if (map == VM_MAP_NULL) {
++		return FALSE;
++	}
++	if (vm_map_is_sealed(map)) {
++		vm_map_deallocate(map);
++		return FALSE;
++	}
++	vm_map_ilk_lock_shared(map);
++	while (addr < end && !backed && !map->terminated) {
++		vm_map_entry_t entry = vm_map_lookup(map, addr);
++		vm_object_t object;
++
++		if (entry == VM_MAP_ENTRY_NULL || entry->is_sub_map || entry->vme_end <= addr) {
++			break;
++		}
++		object = VME_OBJECT(entry);
++		if (object != VM_OBJECT_NULL) {
++			vm_object_lock_shared(object);
++		}
++		while (object != VM_OBJECT_NULL) {
++			vm_object_t next = object->shadow;
++			boolean_t vnode = object->pager != MEMORY_OBJECT_NULL &&
++			    vnode_pager_lookup_vnode(object->pager) != NULL;
++
++			if (next != VM_OBJECT_NULL) {
++				vm_object_lock_shared(next);
++			}
++			vm_object_unlock(object);
++			if (vnode) {
++				backed = TRUE;
++				if (next != VM_OBJECT_NULL) {
++					vm_object_unlock(next);
++				}
++				break;
++			}
++			object = next;
++		}
++		addr = entry->vme_end;
++	}
++	vm_map_ilk_unlock_shared(map);
++	vm_map_deallocate(map);
++	return backed;
++}
