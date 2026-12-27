@@ -233,9 +233,18 @@ for _ in range(acount):
     at += 24
     names.append(addon_raw[at : at + nlen - 1].decode("utf-8", "replace"))
     at += ((nlen + 7) & ~7) + ((packed + 7) & ~7)
-if "bootshim/apfs_boot_util" not in names:
-    raise SystemExit(f"FATAL [Gate 1b]: bootshim/apfs_boot_util missing from NGPUADD2 ({names})")
-print("  [PASS Gate 1] FAT32 Payloads + NGPUADD2 bootshim:", ", ".join(f"{k}={present[k]}B" for k in required))
+required_addon = [
+    "bootshim/apfs_boot_util",
+    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal",
+    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/libvulkan_panfrost.dylib",
+    "GPUBundles/NativeMaliMetal.bundle/Contents/Info.plist",
+    "Library/Audio/Plug-Ins/HAL/Evb10Audio.driver/Contents/MacOS/Evb10Audio",
+    "Library/Audio/Plug-Ins/HAL/Evb10Audio.driver/Contents/Info.plist",
+]
+missing_addon = [r for r in required_addon if r not in names]
+if missing_addon:
+    raise SystemExit(f"FATAL [Gate 1b]: required entries missing from NGPUADD2: {missing_addon} (have {names})")
+print(f"  [PASS Gate 1] FAT32 Payloads + NGPUADD2 ({len(names)} files: Metal + PanVK + Audio HAL + bootshim):", ", ".join(f"{k}={present[k]}B" for k in required))
 
 # Gate 2: payload.json SHA-256 verification
 meta = json.loads(open(payload_json).read())
@@ -350,7 +359,7 @@ def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
         n = max(n, eff)
         if eff >= 1000:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} confirmed args len {eff} >= 1000")
-    for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "apfs-boot-shim=1", "acm_fastsim=1", "use_contiguous_hint=0", "wdt=-1"):
+    for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "sdmmc-boot-manifest=0", "apfs-boot-shim=1", "acm_fastsim=1", "use_contiguous_hint=0", "wdt=-1", "mali=8", "mali-metal=1", "gpu-addon=1", "no-lc=1"):
         if req_arg not in args:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing required boot-arg {req_arg!r}")
     m_mask = re.search(r"\bcpumask=(\S+)", args)

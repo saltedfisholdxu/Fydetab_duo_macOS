@@ -25,10 +25,6 @@ STUB void native_exit_trace(int pid, const char *name, int status) {
     (void)pid; (void)name; (void)status;
 }
 
-/* Optional Mali cache flush hook (overridden when Ken-u/Mali is linked in Milestone 2).
- * Must match FydetabVopDirect.cpp (`extern "C" bool mali_clean_caches(void)`). */
-STUB bool mali_clean_caches(void) { return false; }
-
 /* Optional AP6275P Wi-Fi data-plane hooks (overridden when FydetabWifi is linked in Milestone 2).
  * fydetab_wifi_get_mac returns 0 ONLY on success (FydetabEthernet.cpp:123), so stub must return -1. */
 STUB int fydetab_wifi_get_mac(uint8_t mac[6]) { (void)mac; return -1; }

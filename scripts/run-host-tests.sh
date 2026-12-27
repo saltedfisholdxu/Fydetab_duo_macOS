@@ -45,9 +45,13 @@ if len(cmdline) >= 880:
     sys.exit(f"FAIL: board.toml default kernel_args is {len(cmdline)} bytes (>= 880 budget)")
 if not cmdline.isascii():
     sys.exit("FAIL: non-ASCII character in board.toml kernel_args!")
-for req in ("use_contiguous_hint=0", "wdt=-1", "debug=0x14e", "sw-pac=canonical", "sdmmc-boot-manifest=0"):
+for req in ("use_contiguous_hint=0", "wdt=-1", "debug=0x14e", "sw-pac=canonical", "sdmmc-boot-manifest=0", "mali=8", "mali-metal=1", "gpu-addon=1", "no-lc=1"):
     if req not in args:
         sys.exit(f"FAIL: board.toml kernel_args missing required {req!r}")
+if board.get("payload", {}).get("dram_size") != "0x1C0000000":
+    sys.exit(f"FAIL: board.toml payload.dram_size must be 0x1C0000000 to adopt lower bank RAM")
+if "reg = <0 0x40000000 1 0xC0000000>;" not in dts:
+    sys.exit("FAIL: dts/fydetabduo.dts memory node must span 0x40000000 + 0x1C0000000")
 chosen_u32 = board.get("adt", {}).get("chosen", {}).get("u32", {})
 if chosen_u32.get("kernel-ctrr-to-be-enabled") != 0:
     sys.exit(f"FAIL: board.toml missing [adt.chosen.u32] kernel-ctrr-to-be-enabled = 0 (got {chosen_u32!r})")
@@ -88,12 +92,18 @@ esp_src = (dev / "scripts/pack-fydetab-macos-esp.sh").read_text()
 if '"cpumask", "1"' in esp_src or '"cpumask", "16"' not in esp_src:
     sys.exit("FAIL: pack-fydetab-macos-esp.sh safe-1cpu must use cpumask=16 (boot CPU cpu4 bit 4)")
 series_lines = [l.strip() for l in (dev / "patches/xnu-12377/series").read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
-for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch"):
+for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch"):
     if req_patch not in series_lines:
         sys.exit(f"FAIL: {req_patch} missing from patches/xnu-12377/series")
 wcomb_patch = (dev / "patches/xnu-12377/32-rk3588-wcomb-lower-dram.patch").read_text()
-if "0xF0000000ULL" not in wcomb_patch or "PMAP_MAP_BD_WCOMB" not in wcomb_patch or "VM_WIMG_WCOMB" not in wcomb_patch:
-    sys.exit("FAIL: 32-rk3588-wcomb-lower-dram.patch must cover both PMAP_MAP_BD_WCOMB and VM_WIMG_WCOMB for lower DRAM (< 0xF0000000)")
+if "0xF0000000ULL" not in wcomb_patch or "PMAP_MAP_BD_WCOMB" not in wcomb_patch or "VM_WIMG_WCOMB" not in wcomb_patch or "is_dram_addr(addr)" not in wcomb_patch:
+    sys.exit("FAIL: 32-rk3588-wcomb-lower-dram.patch must exclude RK3588 MMIO [0xF0000000,0x100000000) in is_dram_addr() and cover WCOMB")
+mali_bundle_patch = (dev / "patches/xnu-12377/34-fydetab-mali-gpu-bundle.patch").read_text()
+if "NativeMaliMetal.bundle/Contents/Info.plist" not in mali_bundle_patch or "NativeMaliMetal.cache" not in mali_bundle_patch:
+    sys.exit("FAIL: 34-fydetab-mali-gpu-bundle.patch must look up NativeMaliMetal.bundle and NativeMaliMetal.cache")
+swpac_patcher_src = (dev / "package/SwPac/PipaSwPacPatcher.cpp").read_text()
+if 'commEq(comm, "WindowServer")' in swpac_patcher_src:
+    sys.exit("FAIL: PipaSwPacPatcher.cpp must NOT rewrite standalone WindowServer Mach-O text (causes AMFI vc=0 respawn kill)")
 vc_patch = (dev / "patches/xnu-12377/33-fydetab-vcputc-panic-lockless.patch").read_text()
 if "kernel_debugger_entry_count > 0" not in vc_patch or "VCPUTC_LOCK_LOCK()" not in vc_patch:
     sys.exit("FAIL: 33-fydetab-vcputc-panic-lockless.patch must bypass VCPUTC_LOCK_LOCK when kernel_debugger_entry_count > 0")
@@ -255,7 +265,6 @@ cat > "$TMP/test-link-stubs.c" <<'EOF'
 #include <stdio.h>
 #include <string.h>
 
-extern bool mali_clean_caches(void);
 extern int fydetab_wifi_get_mac(uint8_t mac[6]);
 extern int fydetab_wifi_tx_active(void);
 extern int fydetab_wifi_tx_mbuf(void *m);
@@ -267,7 +276,6 @@ extern bool native_dpu_ubwc_companion_matches(uint64_t, const void *, bool);
 extern int native_gpu_trace_enabled(void);
 
 int main(void) {
-    assert(mali_clean_caches() == false);
     uint8_t mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
     assert(fydetab_wifi_get_mac(mac) != 0);
     assert(fydetab_wifi_tx_active() == 0);

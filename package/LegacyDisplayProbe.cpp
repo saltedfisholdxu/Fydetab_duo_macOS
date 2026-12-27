@@ -37,6 +37,7 @@ void pipa_swpac_probe(void);
 void fydetab_source_storage_probe(void);
 void fydetab_ethernet_probe(void);
 void fydetab_power_start(void) __attribute__((weak_import));
+void mali_start(void);
 void fydetab_audio_start(void) __attribute__((weak_import));
 void rk3588_dvfs_start(void) __attribute__((weak_import));
 }
@@ -323,8 +324,9 @@ void native_legacy_display_late_probe(void) {
     if (eth) fydetab_ethernet_probe();
 
     if (&fydetab_power_start) fydetab_power_start();
-    if (&fydetab_audio_start) fydetab_audio_start();
+    mali_start();
     if (&rk3588_dvfs_start) rk3588_dvfs_start();
+    if (&fydetab_audio_start) fydetab_audio_start();
 
     IOService *display = pendingLegacyDisplay;
     if (!display) return;

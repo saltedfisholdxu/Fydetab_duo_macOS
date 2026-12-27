@@ -1,3 +1,21 @@
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -366,7 +366,14 @@
+  */
+ #include <stdint.h>
+ extern uint64_t                 gDramBase, gDramSize;
+-#define is_dram_addr(addr)      (((uint64_t)(addr) - gDramBase) < gDramSize)
++/*
++ * RK3588S splits LPDDR4X across 0x40000000..0xEFFFFFFF and 0x100000000..0x1FFFFFFFF
++ * around the 256 MiB SoC MMIO aperture at 0xF0000000..0xFFFFFFFF. Exclude that MMIO
++ * hole explicitly so spanning gDramBase=0x40000000, gDramSize=0x1C0000000 never
++ * classifies SoC MMIO registers as DRAM in pmap_map_bd_with_options / wimg_to_pte.
++ */
++#define is_dram_addr(addr)      ((((uint64_t)(addr) - gDramBase) < gDramSize) && \
++                                 !(((uint64_t)(addr) >= 0xF0000000ULL) && ((uint64_t)(addr) < 0x100000000ULL)))
+ 
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -1954,6 +1954,22 @@
@@ -7,12 +25,12 @@
 +/*
 + * RK3588S / multi-bank ARM64 boards split LPDDR4X across a lower bank
 + * (< 0xF0000000, below SoC MMIO at 0xF0000000..0xFFFFFFFF) and an upper bank
-+ * starting at gDramBase (0x100000000). Lower-bank DRAM backs the UEFI GOP
-+ * framebuffer (0xE6C20000) and 32-bit DMA bounce pools (0x62000000/0x62100000);
++ * starting at 0x100000000. Lower-bank DRAM backs the UEFI GOP framebuffer
++ * (0xE6C20000) and 32-bit DMA bounce pools (0x62000000/0x62100000);
 + * downgrading VM_WIMG_WCOMB / PMAP_MAP_BD_WCOMB there to Device-GRE (MAIR 0x0C)
 + * causes synchronous Alignment Faults on dc zva (bzero) and unaligned stores.
 + * Keep Normal Non-Cacheable (CACHE_ATTRINDX_WRITECOMB / MAIR 0x44) for both
-+ * upper and lower DRAM banks while preserving Device-GRE for MMIO >= 0xF0000000.
++ * upper and lower DRAM banks while preserving Device-GRE for MMIO in 0xF0000000..0xFFFFFFFF.
 + */
 +static inline bool
 +pmap_wcomb_is_dram(uint64_t pa)

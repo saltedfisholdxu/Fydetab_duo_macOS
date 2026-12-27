@@ -77,7 +77,7 @@ volume = "FYDEMAC"
 size_mib = 256
 loader = "firmware"
 title = "UniXNU Fydetab Duo - macOS 27.3"
-dram_size = "0xF8000000"
+dram_size = "0x1C0000000"
 panic_screen = false
 pmgr_symbol = ""
 
@@ -130,8 +130,10 @@ kernel_args = [
   "ca-fb-8bit=1",
   "fydetab-usb=5",
   "rk3588-dvfs=6",
-  "rk3588-dvfs-boost-ms=600",
-  "rk3588-gpu=0",
+  "mali=8",
+  "mali-metal=1",
+  "gpu-addon=1",
+  "no-lc=1",
 ]
 
 # 26C5035r QuartzCore 8-bit BGRX scanout fixup (dyld_shared_cache_arm64e.03) — prevents 'b3a8'/XR10 fallback on 8-bit VOP2/GOP.

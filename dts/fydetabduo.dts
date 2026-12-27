@@ -9,13 +9,14 @@
 	// Verified live UEFI memory map on Fydetab Duo (uefi-fydetabduo v3/v4):
 	//   - Lower bank: 2657 MiB contiguous conventional RAM at 0x40000000..0xE6189000
 	//   - Upper bank: 4096 MiB contiguous conventional RAM at 0x100000000..0x200000000
-	// Primary managed window owns 3.875 GiB (0xF8000000) in the upper 4 GiB run.
-	// macOS 27.3 also adopts the lower bank (~2.59 GiB) via window-outside-memory-adoption.patch
-	// while preserving 0x62000000..0x62200000 via owned_memory_outside_reserved for 32-bit DMA
-	// (OHCI at 0x62000000 and DW-MSHC IDMAC at 0x62100000).
-	memory@100000000 {
+	// Primary managed window owns 3.875 GiB (0xF8000000) in the upper 4 GiB run
+	// (owned_memory_size in board.toml), while DRAM spans 0x40000000..0x200000000
+	// (0x1C0000000 bytes; RK3588 MMIO 0xF0000000..0xFFFFFFFF is excluded from is_dram_addr()
+	// by 32-rk3588-wcomb-lower-dram.patch) so arm_vm_outside_init() adopts the full ~2.59 GiB
+	// lower bank while reserving 0x62000000..0x62200000 for 32-bit DMA (OHCI + SDMMC IDMAC).
+	memory@40000000 {
 		device_type = "memory";
-		reg = <1 0x00000000 0 0xF8000000>;
+		reg = <0 0x40000000 1 0xC0000000>;
 	};
 };
 

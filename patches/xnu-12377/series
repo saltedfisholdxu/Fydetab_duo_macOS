@@ -27,3 +27,4 @@
 31-kernel-stack-shift.patch
 32-rk3588-wcomb-lower-dram.patch
 33-fydetab-vcputc-panic-lockless.patch
+34-fydetab-mali-gpu-bundle.patch

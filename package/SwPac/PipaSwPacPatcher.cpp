@@ -201,7 +201,10 @@ static bool isSafeStandaloneUiProcess(void) {
     proc_selfname(comm, static_cast<int>(sizeof(comm)));
     switch (comm[0]) {
     case 'W':
-        return commEq(comm, "WindowServer") || commEq(comm, "WallpaperAgent") ||
+        // Omit WindowServer: patching its standalone Mach-O text page in UBC RAM invalidates
+        // CS_VALID (vc=0) if launchd respawns it, triggering AMFI Launch Constraint kills.
+        // WindowServer's hot code lives in dyld_shared_cache [0x180000000, 0x380000000).
+        return commEq(comm, "WallpaperAgent") ||
                commEq(comm, "WallpaperImageE") || commEq(comm, "WallpaperAerial") ||
                commEq(comm, "WebContent");
     case 'D':

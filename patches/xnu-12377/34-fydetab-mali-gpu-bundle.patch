@@ -1,0 +1,32 @@
+Recognize NativeMaliMetal.bundle in /Library/GPUBundles and mount NativeMaliMetal.cache
+for _windowserver (uid 88) so native_gpu_addon_stage reaches 5 (unblocking sandboxed
+read/mmap in macos-gpu-bundles-sandbox-map.patch) and shader caches persist cleanly.
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9848,9 +9848,9 @@
+ static void
+ native_owner_macos_gpu_shader_cache(proc_t p, user_addr_t scratch, bool covered)
+ {
+-	static const char cache[] = "/private/var/tmp/NativeAdrenoMetal.cache";
+-	static const char point[] = "/Library/GPUBundles/NativeAdrenoMetal.cache";
+-	static const char covered_point[] = "/private/var/ngpu/no-bundles/NativeAdrenoMetal.cache";
++	static const char cache[] = "/private/var/tmp/NativeMaliMetal.cache";
++	static const char point[] = "/Library/GPUBundles/NativeMaliMetal.cache";
++	static const char covered_point[] = "/private/var/ngpu/no-bundles/NativeMaliMetal.cache";
+ 	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
+ 	int32_t result = 0;
+ 	uint32_t asked = 1;
+@@ -9927,8 +9927,12 @@
+ 	/* The plugin is a file of the Data volume's /Library/GPUBundles (GPUBundles/ files of the addon), not a union view. */
+ 	vnode_t probe = NULLVP;
+ 	native_gpu_addon_stage = 1;
+-	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
++	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeMaliMetal.bundle/Contents/Info.plist", 0, &probe,
+ 	    vfs_context_current());
++	if (native_gpu_addon_status) {
++		native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
++		    vfs_context_current());
++	}
+ 	if (!native_gpu_addon_status) {
+ 		vnode_put(probe);
+ 		native_gpu_addon_stage = 5;

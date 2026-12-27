@@ -717,6 +717,60 @@ cxx(aks_dir / "NativeKeyStoreEvents.cpp", ke_o, extra=("-I", str(aks_dir), "-Wno
 objs.append(stage_late(ke_o, "NativeKeyStoreEvents.cpp"))
 print("PASS: 26C5035r AppleKeyStoreState staged")
 
+# ==============================================================================
+# 6. IOGraphicsFamily::IOAccelerator -> AGXAccelerator (for Mali-G610 Metal)
+# ==============================================================================
+accel_plan_p = next((p for p in (
+    ROOT / "scripts/data/ioaccelerator-base-abi-26C5035r.json",
+    DEVICE / "../refs/UniXNU/scripts/data/ioaccelerator-base-abi-26C5035r.json",
+) if p.is_file()), None)
+require(accel_plan_p is not None, "missing scripts/data/ioaccelerator-base-abi-26C5035r.json")
+aplan = json.loads(accel_plan_p.read_text())
+require(
+    aplan.get("base_class") == "IOAccelerator"
+    and aplan.get("instance_bytes") == 136
+    and aplan.get("virtual_entries") == 272
+    and not aplan.get("operational_overrides"),
+    f"unexpected 26C5035r IOAccelerator ABI plan: {accel_plan_p}",
+)
+(FP / "OriginalAcceleratorABI.h").write_text(
+    "// SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+    "#pragma once\n"
+    "#include <IOKit/IOService.h>\n"
+    "class IOAccelerator : public IOService {\n"
+    "    OSDeclareAbstractStructors(IOAccelerator)\n"
+    "};\n"
+    "static_assert(sizeof(IOService) == 136 && sizeof(IOAccelerator) == 136, \"26C5035r IOAccelerator size\");\n"
+)
+accel_cpp = FP / "NativeMaliAccelerator.cpp"
+accel_cpp.write_text(
+    "// SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+    "#include \"OriginalAcceleratorABI.h\"\n"
+    "class AGXAccelerator : public IOAccelerator {\n"
+    "    OSDeclareDefaultStructors(AGXAccelerator)\n"
+    "};\n"
+    "OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)\n"
+    "extern \"C\" IOService *native_mali_accelerator_allocate(void) { return new AGXAccelerator; }\n"
+    "extern \"C\" unsigned native_mali_accelerator_instance_size(void) { return sizeof(AGXAccelerator); }\n"
+)
+accel_o = FP / "NativeMaliAccelerator.o"
+cxx(accel_cpp, accel_o, extra=("-I", str(FP), "-Wno-overloaded-virtual"))
+objs.append(stage_late(accel_o, "NativeMaliAccelerator.cpp"))
+_, asyms_acc, _, _, _ = parse_obj_syms_and_vtable(accel_o, "__ZTV14AGXAccelerator", 272)
+acc_bind = {
+    "__ZN13IOAcceleratorC2EPK11OSMetaClass": int(aplan["protected_compatible_constructor_aliases"][0], 16),
+    "__ZN13IOAcceleratorD2Ev": int(aplan["nondeleting_destructor"], 16),
+    "__ZN13IOAccelerator10gMetaClassE": int(aplan["metaclass"], 16),
+}
+acc_undef = {nm for nm, _, k in asyms_acc if k == 1 and "13IOAccelerator" in nm}
+require(acc_undef and not (acc_undef - set(acc_bind)), f"unbound IOAccelerator symbols: {sorted(acc_undef - set(acc_bind))}")
+objs.extend(emit_bindings(
+    "accel",
+    {nm: acc_bind[nm] for nm in acc_undef},
+    {"__ZN13IOAccelerator10gMetaClassE"},
+))
+print("PASS: 26C5035r AGXAccelerator (IOGraphicsFamily::IOAccelerator, size 136, 272 slots) staged")
+
 # Archive everything into build/native-legacy-display/libNativeLegacyDisplay.late.a
 archive = OUT / "libNativeLegacyDisplay.late.a"
 archive.unlink(missing_ok=True)

@@ -111,7 +111,44 @@ if dvfs_src_dir is None:
 dvfs_sources = sorted(dvfs_src_dir.glob('*.cpp')) + [DEVICE / 'package/Rk3588DvfsBoard.cpp']
 build_cxx_bundle('rk3588-dvfs', 'libRk3588Dvfs.a', dvfs_sources, [dvfs_src_dir, DEVICE / 'package'])
 
-# 6. LinkStubs
+# 6. FydetabMali (Mali-G610 CSF kernel driver + build-time mali_csffw.inc generation)
+import hashlib
+mali_dir = DEVICE / 'package/Mali'
+mali_out = ROOT / 'build/fydetab-mali'
+mali_out.mkdir(parents=True, exist_ok=True)
+fw_candidates = []
+if os.environ.get('FYDETAB_MALI_CSFFW'):
+    fw_candidates.append(Path(os.environ['FYDETAB_MALI_CSFFW']))
+for cand in (
+    DEVICE.parent / 'cache/mali_csffw.bin',
+    Path(os.environ.get('IPADOS_REPO', Path.home() / 'work/project/fydetab_duo_macOS')) / '.cache/firmware/mali_csffw.bin',
+    Path('/mnt/mac/Users') / Path.home().name / 'work/project/fydetab_duo_macOS/.cache/firmware/mali_csffw.bin',
+):
+    fw_candidates.append(cand)
+fw_path = next((p for p in fw_candidates if p.is_file()), None)
+if fw_path is None:
+    sys.exit(f'build-fydetab-peripherals: missing mali_csffw.bin (checked {[str(p) for p in fw_candidates]})')
+fw_bytes = fw_path.read_bytes()
+fw_sha = hashlib.sha256(fw_bytes).hexdigest()
+EXPECTED_FW_SHA = '8e7c821a55ca1c345cc79f61243616dd25fc35b81f090946f302886d67712df5'
+if fw_sha != EXPECTED_FW_SHA:
+    sys.exit(f'build-fydetab-peripherals: mali_csffw.bin SHA-256 {fw_sha} != pinned {EXPECTED_FW_SHA}')
+fw_inc = mali_out / 'mali_csffw.inc'
+header = f'// Generated from {fw_path.name} ({len(fw_bytes)} bytes, sha256 {fw_sha}). Do not edit.\n'
+if not fw_inc.is_file() or not fw_inc.read_text(errors='ignore').startswith(header):
+    lines = [header]
+    for off in range(0, len(fw_bytes), 32):
+        lines.append(','.join(f'0x{b:02x}' for b in fw_bytes[off:off + 32]) + ',\n')
+    fw_inc.write_text(''.join(lines))
+build_cxx_bundle(
+    'fydetab-mali',
+    'libFydetabMali.a',
+    [mali_dir / 'Mali.cpp'],
+    [mali_out, mali_dir],
+    ['-DFYDETAB_MACOS27=1', '-Wno-overloaded-virtual', '-Wno-unused-function'],
+)
+
+# 7. LinkStubs
 stubs_out = ROOT / 'build/link-stubs'
 stubs_out.mkdir(parents=True, exist_ok=True)
 stubs_src = DEVICE / 'package/LinkStubs.c'
