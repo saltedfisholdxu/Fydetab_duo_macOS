@@ -57,9 +57,13 @@ static constexpr const char kMacOsDefaultGrant[] =
     "WindowServer,loginwindow,Dock,Finder,ControlCenter,NotificationCenter,"
     "Setup Assistant,SystemUIServer,SystemSettings,System Settings,WallpaperAgent,Spotlight,"
     "Terminal,Safari,TextEdit,SecurityAgent,iconservicesagent,corebrightnessd,"
+    "MenuBarAgent,Installer Progre,"
     "talagent,talagentd,MTLCompilerService,com.apple.WebKit.GPU,com.apple.WebKit.WebContent,"
     "WindowManager,WallpaperImageExtension,WallpaperVideoExtension,WallpaperAerialsExtension,"
     "Preview,QuickLookUIService,Activity Monitor,replayd,Notes,Calendar,Maps,Photos,Music";
+extern "C" volatile uint64_t fydetab_mali_submits = 0;
+extern "C" volatile uint32_t fydetab_mali_bo_live = 0;
+extern "C" volatile uint64_t fydetab_mali_bo_bytes = 0;
 #else
 // The display driver's GPU hand-off (drivers/GopFramebuffer/NativeGOPPresenter.cpp, linked with the display archive only): the render server's
 // presenter reaches it through its connection to this driver, because the sandbox lets it open the accelerator and not the presenter's service.
@@ -186,12 +190,21 @@ void setNpllMHz(unsigned mhz) {
 }
 
 void setClocks() {
+#if defined(FYDETAB_MACOS27)
+  // Match hardware-proven Fydetab Duo iPadOS defaults (NPLL 800 MHz, div 0) so Mali never
+  // boots at 198 MHz GPLL/6 and avoids live GPLL/6 -> PVTPLL clock-source switching mid-job.
+  unsigned div = 0;
+  unsigned source = 3;
+  unsigned npllMhz = 800;
+#else
   unsigned div = 5;
+  unsigned source = 0;
+  unsigned npllMhz = 0;
+#endif
   PE_parse_boot_argn("mali-div", &div, sizeof div);
   if (div > 31) div = 5;
-  // mali-pll=N picks clk_gpu_src's source: 0 GPLL (the default: 1188 MHz, so mali-div=1 is 594 MHz and 5 is 198), 1 CPLL, 2 AUPLL, 3 NPLL.
+  // mali-pll=N picks clk_gpu_src's source: 0 GPLL (1188 MHz), 1 CPLL, 2 AUPLL, 3 NPLL.
   // The GPU rail is 0.75 V (UEFI sets it); the vendor's operating-point table has 800 MHz at 0.75 V for the worst chips, and 900 MHz at 0.80 V.
-  unsigned source = 0;
   PE_parse_boot_argn("mali-pll", &source, sizeof source);
   if (source > 3) source = 0;
   for (const Pll &pll : kPlls)
@@ -201,8 +214,8 @@ void setClocks() {
     printf("mali: %s is not running or not locked: staying on gpll\n", kPlls[source].name);
     source = 0;
   }
-  unsigned npllMhz = 0;
-  if (source == 3 && PE_parse_boot_argn("mali-npll", &npllMhz, sizeof npllMhz) && npllMhz >= 400 && npllMhz <= 1100) setNpllMHz(npllMhz);
+  PE_parse_boot_argn("mali-npll", &npllMhz, sizeof npllMhz);
+  if (source == 3 && npllMhz >= 400 && npllMhz <= 1100) setNpllMHz(npllMhz);
   printf("mali: clocks before: sel158 %#x gate66 %#x\n", gCru[kCruSel158 / 4], gCru[kCruGate66 / 4]);
   gCru[kCruSel158 / 4] = (0xffu << 16) | (source << 5) | div;                      // PLL / (div + 1)
   gCru[kCruGate66 / 4] = ((1u << 1 | 1u << 4 | 1u << 6 | 1u << 7) << 16);          // ungate the four GPU clocks
@@ -2565,6 +2578,10 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       }
       boLiveBytes += bo->size;
       if (boLiveBytes > boPeakBytes) boPeakBytes = boLiveBytes;
+#if defined(FYDETAB_MACOS27)
+      __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&fydetab_mali_bo_bytes, bo->size, __ATOMIC_RELAXED);
+#endif
       mali_bo_create_out o = {h + 1, 0, bo->size};
       PUT_OUT(mali_bo_create_out, o);
       return kIOReturnSuccess;
@@ -2588,6 +2605,16 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       bos[h] = bo;
       boAdded(bo);
       boHostBytes += bo->size;
+#if defined(FYDETAB_MACOS27)
+      __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
+      static unsigned hostShown = 0;
+      if (hostShown < 6) {
+        ++hostShown;
+        printf("mali: host bo #%u %s h=%u ptr=%#llx sz=%llu KiB%s\n", hostShown, ownerName, h + 1,
+               static_cast<unsigned long long>(i.ptr), static_cast<unsigned long long>(bo->size >> 10),
+               bo->readOnly ? " ro" : "");
+      }
+#endif
       mali_bo_create_out o = {h + 1, 0, bo->size};
       PUT_OUT(mali_bo_create_out, o);
       return kIOReturnSuccess;
@@ -2596,11 +2623,19 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       NEED_IN(mali_bo_destroy_in, i);
       Bo *bo = boFor(i.handle);
       if (!bo) return kIOReturnBadArgument;
-      if (!bo->host && !bo->hostCopy) boLiveBytes -= bo->size;
+      if (!bo->host && !bo->hostCopy) {
+        boLiveBytes -= bo->size;
+#if defined(FYDETAB_MACOS27)
+        __atomic_sub_fetch(&fydetab_mali_bo_bytes, bo->size, __ATOMIC_RELAXED);
+#endif
+      }
       bos[i.handle - 1] = nullptr;
       if (i.handle - 1 < boScan) boScan = i.handle - 1;
       boRemoved(bo);
       boRelease(bo);
+#if defined(FYDETAB_MACOS27)
+      __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
+#endif
       return kIOReturnSuccess;
     }
     case MALI_VM_BIND: {
@@ -2665,6 +2700,14 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       if (act < 0) return kIOReturnNoResources;
       if (!groupSubmit(*g, i.queue, i.cs_va, i.cs_size, i.latest_flush, &o.seqno)) return kIOReturnNoSpace;
       ++boSubmits;
+#if defined(FYDETAB_MACOS27)
+      const uint64_t subIdx = __atomic_add_fetch(&fydetab_mali_submits, 1ull, __ATOMIC_RELAXED);
+      if (subIdx <= 8) {
+        printf("mali: submit #%llu %s grp=%u q=%u cs=%#llx sz=%u -> seq=%llu\n",
+               static_cast<unsigned long long>(subIdx), ownerName, g->id, i.queue,
+               static_cast<unsigned long long>(i.cs_va), i.cs_size, static_cast<unsigned long long>(o.seqno));
+      }
+#endif
       boTraceFlush();
       PUT_OUT(mali_group_submit_out, o);
       return kIOReturnSuccess;

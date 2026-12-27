@@ -498,6 +498,20 @@ class Host {
     return waitCardTran(1000000);
   }
 
+  // Panic-context bus takeover when another CPU halted mid-transfer while holding NativeSdmmc::gate.
+  // Aborts any in-flight IDMAC/PIO transfer without logging (avoiding console_write recursion),
+  // resets controller FIFO/DMA, sends CMD12 STOP_TRANSMISSION, and waits for TRAN state.
+  void panicResetBus() {
+    if (!plat_ || !regs_ || !ready_) return;
+    stopIdmac();
+    uint32_t resp[4] = {};
+    (void)sendCmd(12, 0, kCmdRespExpect | kCmdCheckCrc | kCmdStopAbort, resp);
+    (void)waitReset(kCtrlFifoReset | kCtrlDmaReset);
+    wr(kRegRintsts, 0xffffffffu);
+    (void)waitCardNotBusy(250000);
+    (void)waitCardTran(250000);
+  }
+
  private:
   const Platform *plat_ = nullptr;
   void *regs_ = nullptr;

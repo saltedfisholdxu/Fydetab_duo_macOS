@@ -45,7 +45,7 @@ if len(cmdline) >= 880:
     sys.exit(f"FAIL: board.toml default kernel_args is {len(cmdline)} bytes (>= 880 budget)")
 if not cmdline.isascii():
     sys.exit("FAIL: non-ASCII character in board.toml kernel_args!")
-for req in ("use_contiguous_hint=0", "wdt=-1", "debug=0x14e", "sw-pac=canonical", "sdmmc-boot-manifest=0", "mali=8", "mali-metal=1", "gpu-addon=1", "no-lc=1"):
+for req in ("use_contiguous_hint=0", "wdt=-1", "debug=0x14e", "sw-pac=canonical", "sdmmc-boot-manifest=0", "rk3588-gpu-min=400", "mali=8", "mali-metal=1", "gpu-addon=1", "no-lc=1"):
     if req not in args:
         sys.exit(f"FAIL: board.toml kernel_args missing required {req!r}")
 if board.get("payload", {}).get("dram_size") != "0x1C0000000":
@@ -77,6 +77,11 @@ if i_owner < 0 or i_klog < 0 or i_ready < 0 or i_owner > i_ready or i_klog > i_r
     sys.exit(f"FAIL: race invariant violated in NativeSdmmc::start(): owner={i_owner}, initKlog={i_klog}, ready={i_ready}")
 if "kextBase->getSuperClass() == service" not in sdmmc_src:
     sys.exit("FAIL: NativeSdmmc.cpp missing FYDETAB_MACOS27 kext IOBlockStorageDevice parent check")
+if "panicResetBus()" not in sdmmc_src or "kernel_debugger_entry_count" not in sdmmc_src:
+    sys.exit("FAIL: NativeSdmmc.cpp missing panic-context bus takeover for FYDELOG2")
+disp_py = (dev / "scripts/build-fydetab-display.py").read_text()
+if "NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1" not in disp_py or "are_timings_enabled() const=0" not in disp_py:
+    sys.exit("FAIL: build-fydetab-display.py must use NATIVE_LEGACY_CLEAR_SWAP_QUEUE (26C5035r slot 470=are_timings_enabled, slot 471=clear_up_swap_queue_gated)")
 
 # Static invariants in kernel patches, KeyStoreProbe, and ESP packager
 halt_patch = (dev / "patches/xnu-12377/23-fydetab-psci-halt-system-off.patch").read_text()
@@ -105,8 +110,12 @@ swpac_patcher_src = (dev / "package/SwPac/PipaSwPacPatcher.cpp").read_text()
 if 'commEq(comm, "WindowServer")' in swpac_patcher_src:
     sys.exit("FAIL: PipaSwPacPatcher.cpp must NOT rewrite standalone WindowServer Mach-O text (causes AMFI vc=0 respawn kill)")
 vc_patch = (dev / "patches/xnu-12377/33-fydetab-vcputc-panic-lockless.patch").read_text()
-if "kernel_debugger_entry_count > 0" not in vc_patch or "VCPUTC_LOCK_LOCK()" not in vc_patch:
-    sys.exit("FAIL: 33-fydetab-vcputc-panic-lockless.patch must bypass VCPUTC_LOCK_LOCK when kernel_debugger_entry_count > 0")
+if "kernel_debugger_entry_count > 0" not in vc_patch or "gc_enabled || lockless" not in vc_patch or "fydetab-vc-keep" not in vc_patch:
+    sys.exit("FAIL: 33-fydetab-vcputc-panic-lockless.patch must bypass gc_enabled during panic and honor fydetab-vc-keep in gc_pause")
+if "disableConsoleOutput = 0" not in halt_patch:
+    sys.exit("FAIL: 23-fydetab-psci-halt-system-off.patch must clear disableConsoleOutput on kPEPanicBegin")
+if '"macos-live-log"' not in esp_src or '"fydetab-vc-keep"' not in esp_src:
+    sys.exit("FAIL: pack-fydetab-macos-esp.sh missing macos-live-log (fydetab-vc-keep=1) boot entry")
 klog_patch = (dev / "patches/xnu-12377/29-fydetab-sdmmc-klog.patch").read_text()
 if "fydetab_klog_record(str, size)" not in klog_patch or "fydetab_klog_record(&c, 1)" not in klog_patch or "_cnputc(char c, bool poll)" in klog_patch:
     sys.exit("FAIL: 29-fydetab-sdmmc-klog.patch must record in console_write & console_write_unbuffered (not post-ring _cnputc)")

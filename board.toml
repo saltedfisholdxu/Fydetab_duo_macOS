@@ -130,6 +130,7 @@ kernel_args = [
   "ca-fb-8bit=1",
   "fydetab-usb=5",
   "rk3588-dvfs=6",
+  "rk3588-gpu-min=400",
   "mali=8",
   "mali-metal=1",
   "gpu-addon=1",

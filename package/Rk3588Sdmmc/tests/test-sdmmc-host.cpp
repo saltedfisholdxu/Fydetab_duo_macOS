@@ -318,6 +318,18 @@ int main() {
   uint8_t readback[512 * 2] = {};
   assert(host.readBlocks(200, 2, readback) == sdmmc::kOk);
   assert(memcmp(pattern, readback, sizeof(pattern)) == 0);
+
+  // Panic bus takeover: reset IDMAC + CMD12 abort + PIO write to aux (FYDELOG2) window succeeds cleanly.
+  assert(host.setAuxWriteRange(220, 225));
+  uint8_t panicLog[512];
+  memset(panicLog, 0xa5, sizeof(panicLog));
+  host.panicResetBus();
+  assert(host.writeBlocks(220, 1, panicLog) == sdmmc::kOk);
+  uint8_t panicRead[512] = {};
+  assert(host.readBlocks(220, 1, panicRead) == sdmmc::kOk);
+  assert(memcmp(panicLog, panicRead, sizeof(panicLog)) == 0);
+  host.clearAuxWriteRange();
+
   host.clearWriteRange();
   assert(host.writeBlocks(200, 1, pattern) == sdmmc::kErrWriteDenied);
 

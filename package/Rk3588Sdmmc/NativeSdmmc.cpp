@@ -62,6 +62,7 @@ extern "C" void fydetab_rtc_early_init(void) __attribute__((weak_import));
 extern "C" char fydetab_klog_buf[] __attribute__((weak_import));
 extern "C" volatile uint64_t fydetab_klog_head __attribute__((weak_import));
 extern "C" const uint32_t fydetab_klog_size __attribute__((weak_import));
+extern "C" unsigned int kernel_debugger_entry_count __attribute__((weak_import));
 
 static_assert(sizeof(IOService) == 0x88, "IOService layout differs from the original kernelcache");
 #if !defined(FYDETAB_MACOS27)
@@ -332,43 +333,54 @@ class NativeSdmmc : public IOService {
     return (result == sdmmc::kErrCmdTimeout || result == sdmmc::kErrDataTimeout) ? kIOReturnTimeout : kIOReturnIOError;
   }
 
-  IOReturn writeBlocks(uint64_t lba, uint32_t count, const void *in, bool tryLockOnly = false) {
+  IOReturn writeBlocks(uint64_t lba, uint32_t count, const void *in, bool tryLockOnly = false, bool forcePanic = false) {
     if (!gate) return kIOReturnNotReady;
-    if (tryLockOnly) {
-      bool locked = false;
-      for (unsigned i = 0; i < 200; ++i) {
+    bool locked = false;
+    if (tryLockOnly || forcePanic) {
+      const unsigned maxMs = forcePanic ? 50u : 200u;
+      for (unsigned i = 0; i < maxMs; ++i) {
         if (IOLockTryLock(gate)) { locked = true; break; }
         IODelay(1000);
       }
-      if (!locked) return kIOReturnBusy;
+      if (!locked && !forcePanic) return kIOReturnBusy;
+      if (!locked && forcePanic) {
+        static bool panicBusResetDone = false;
+        if (!panicBusResetDone) {
+          panicBusResetDone = true;
+          host.panicResetBus();
+        }
+      }
     } else {
       IOLockLock(gate);
+      locked = true;
     }
     const int result = host.writeBlocks(lba, count, in);
     native_emmc_write_calls = native_emmc_write_calls + 1;
     native_emmc_write_blocks = host.stats.writeBlocks;
     native_emmc_write_us = host.stats.writeUs;
     if (result != sdmmc::kOk) native_emmc_write_failures = native_emmc_write_failures + 1;
-    IOLockUnlock(gate);
+    if (locked) IOLockUnlock(gate);
     if (result == sdmmc::kOk) return kIOReturnSuccess;
     return (result == sdmmc::kErrCmdTimeout || result == sdmmc::kErrDataTimeout) ? kIOReturnTimeout : kIOReturnIOError;
   }
 
-  IOReturn flush(bool tryLockOnly = false) {
+  IOReturn flush(bool tryLockOnly = false, bool forcePanic = false) {
     if (!gate) return kIOReturnNotReady;
-    if (tryLockOnly) {
-      bool locked = false;
-      for (unsigned i = 0; i < 200; ++i) {
+    bool locked = false;
+    if (tryLockOnly || forcePanic) {
+      const unsigned maxMs = forcePanic ? 50u : 200u;
+      for (unsigned i = 0; i < maxMs; ++i) {
         if (IOLockTryLock(gate)) { locked = true; break; }
         IODelay(1000);
       }
-      if (!locked) return kIOReturnBusy;
+      if (!locked && !forcePanic) return kIOReturnBusy;
     } else {
       IOLockLock(gate);
+      locked = true;
     }
     const int result = host.flushCache();
     native_emmc_flush_calls = native_emmc_flush_calls + 1;
-    IOLockUnlock(gate);
+    if (locked) IOLockUnlock(gate);
     if (result == sdmmc::kOk) return kIOReturnSuccess;
     return kIOReturnIOError;
   }
@@ -1466,12 +1478,17 @@ static uint8_t *gKlogScratch = nullptr;
 
 void NativeSdmmc::flushKlogNow(bool shuttingDown) {
   if (!gKlogScratch || !gKlogRingSize || !gKlogSlotLba) return;
+  const bool inPanic = shuttingDown && &kernel_debugger_entry_count && (kernel_debugger_entry_count > 0);
   if (shuttingDown) {
-    for (unsigned wait = 0; wait < 200; ++wait) {
+    const unsigned maxWait = inPanic ? 50u : 200u;
+    for (unsigned wait = 0; wait < maxWait; ++wait) {
       if (__atomic_exchange_n(&gKlogInFlush, 1, __ATOMIC_ACQ_REL) == 0) goto acquired;
       IODelay(1000);
     }
-    return;
+    if (!inPanic) return;
+    // In single-CPU panic context all other CPUs are halted; override a stalled holder so panic text always flushes.
+    __atomic_store_n(&gKlogInFlush, 1, __ATOMIC_RELEASE);
+    goto acquired;
   }
   if (__atomic_exchange_n(&gKlogInFlush, 1, __ATOMIC_ACQ_REL) != 0) return;
 
@@ -1494,7 +1511,7 @@ acquired:
         gKlogScratch[i] = static_cast<uint8_t>(fydetab_klog_buf[(pos + i) & (gKlogRingSize - 1u)]);
       }
       if (paddedBytes > rawBytes) bzero(gKlogScratch + rawBytes, paddedBytes - rawBytes);
-      if (writeBlocks(gKlogSlotLba + 1u + (pos / sdmmc::kBlockBytes), sectors, gKlogScratch, shuttingDown) !=
+      if (writeBlocks(gKlogSlotLba + 1u + (pos / sdmmc::kBlockBytes), sectors, gKlogScratch, shuttingDown, inPanic) !=
           kIOReturnSuccess) {
         writeOk = false;
       }
@@ -1504,13 +1521,19 @@ acquired:
       alignas(8) uint8_t hdrBlk[sdmmc::kBlockBytes];
       clock_sec_t calSec = 0;
       clock_usec_t calUsec = 0;
-      clock_get_calendar_microtime(&calSec, &calUsec);
+      if (!inPanic) {
+        clock_get_calendar_microtime(&calSec, &calUsec);
+      }
       encodeLogSlotHdr(hdrBlk, gKlogBootSeq, gKlogFlushed, nowUs() / 1000000ull, static_cast<uint64_t>(calSec));
-      (void)writeBlocks(gKlogSlotLba, 1, hdrBlk, shuttingDown);
-      (void)flush(shuttingDown);
+      (void)writeBlocks(gKlogSlotLba, 1, hdrBlk, shuttingDown, inPanic);
+      (void)flush(shuttingDown, inPanic);
     }
   }
   __atomic_store_n(&gKlogInFlush, 0, __ATOMIC_RELEASE);
+}
+
+extern "C" uint64_t fydetab_klog_flushed_bytes(void) {
+  return __atomic_load_n(&gKlogFlushed, __ATOMIC_RELAXED);
 }
 
 extern "C" void fydetab_klog_flush_now(void) {

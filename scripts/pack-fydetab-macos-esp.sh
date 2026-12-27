@@ -96,6 +96,7 @@ def replace_arg(line: str, key: str, val: str) -> str:
     return " ".join(out)
 
 # RK3588S boot core is A55 cpu4 (bit 4 = 16); cpumask=1 disables the boot CPU and panics arm_init.c:662.
+live_log_args = replace_arg(base_args, "fydetab-vc-keep", "1")
 safe_args = replace_arg(replace_arg(base_args, "smp", "0"), "cpumask", "16")
 
 new_toml = f'''version = 1
@@ -116,6 +117,14 @@ type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
 args = "{base_args}"
+
+[[entry]]
+id = "macos-live-log"
+title = "macOS 27.3 (Live Log)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "{live_log_args}"
 
 [[entry]]
 id = "macos-safe-1cpu"
@@ -167,6 +176,14 @@ type = "xnu"
 path = "Payloads-macos27/kernel.macho"
 initrd = "Payloads-macos27/scratch-data.img"
 args = "{base_args}"
+
+[[entry]]
+id = "macos-live-log"
+title = "macOS 27.3 (Live Log)"
+type = "xnu"
+path = "Payloads-macos27/kernel.macho"
+initrd = "Payloads-macos27/scratch-data.img"
+args = "{live_log_args}"
 
 [[entry]]
 id = "macos-safe-1cpu"
@@ -359,9 +376,11 @@ def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
         n = max(n, eff)
         if eff >= 1000:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} confirmed args len {eff} >= 1000")
-    for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "sdmmc-boot-manifest=0", "apfs-boot-shim=1", "acm_fastsim=1", "use_contiguous_hint=0", "wdt=-1", "mali=8", "mali-metal=1", "gpu-addon=1", "no-lc=1"):
+    for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "sdmmc-boot-manifest=0", "apfs-boot-shim=1", "acm_fastsim=1", "use_contiguous_hint=0", "wdt=-1", "rk3588-gpu-min=400", "mali=8", "mali-metal=1", "gpu-addon=1", "no-lc=1"):
         if req_arg not in args:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing required boot-arg {req_arg!r}")
+    if eid == "macos-live-log" and "fydetab-vc-keep=1" not in args:
+        raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing fydetab-vc-keep=1")
     m_mask = re.search(r"\bcpumask=(\S+)", args)
     if m_mask:
         mask_val = int(m_mask.group(1), 0)
@@ -388,8 +407,8 @@ if "# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---" not in dual_raw or "# --- 
 dual_parsed = tomllib.loads("version = 1\n" + dual_raw)
 dual_entries = dual_parsed.get("entry") or []
 dual_ids = [e.get("id") for e in dual_entries]
-if dual_ids != ["macos-gui", "macos-safe-1cpu", "macos-init-data"]:
-    raise SystemExit(f"FATAL [Gate 4]: dualboot-entries.toml IDs={dual_ids!r} != ['macos-gui', 'macos-safe-1cpu', 'macos-init-data']")
+if dual_ids != ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data"]:
+    raise SystemExit(f"FATAL [Gate 4]: dualboot-entries.toml IDs={dual_ids!r} != ['macos-gui', 'macos-live-log', 'macos-safe-1cpu', 'macos-init-data']")
 for e in dual_entries:
     max_len = max(max_len, check_macos_xnu_entry(e, "Payloads-macos27", "dualboot"))
 

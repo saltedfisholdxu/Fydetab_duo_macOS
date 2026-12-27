@@ -265,12 +265,13 @@ ioav_syms = entry_syms("com.apple.iokit.IOAVFamily")
 surf_syms = entry_syms("com.apple.iokit.IOSurface")
 ztv_va = mfg_syms["__ZTV25IOMobileFramebufferLegacy"]
 
-slot_vas = []
+slot_vas, slot_divs = [], []
 for si in range(484):
     rw = struct.unpack("<Q", kc_read(ztv_va + 16 + si * 8, 8))[0]
     if si == 483:
         require(rw == 0, "IOMobileFramebufferLegacy vtable must end at slot 483")
         break
+    slot_divs.append((rw >> 32) & 0xFFFF)
     if rw == 0:
         slot_vas.append(0)
     elif (rw >> 63) & 1:
@@ -286,7 +287,7 @@ macos_abi = """// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
+#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1
 #define NATIVE_LEGACY_LEAVES(LEAF)
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *,uint32_t,uint32_t);
 static constexpr unsigned kLegacyCurrentSwap=8192,kLegacyVsyncClients=8312,
@@ -379,7 +380,8 @@ named_slots = {
     461: " virtual bool finfoSupportIOSharedQueue();\n",
     462: " virtual IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0;\n",
     463: " virtual IOReturn notifyCrcReady(uint32_t)=0;\n",
-    470: " virtual bool cancelSwapsAfterTimeout()=0;\n",
+    470: " virtual bool are_timings_enabled() const=0;\n",
+    471: " virtual void clear_up_swap_queue_gated();\n",
     479: " virtual int applyStateRequest(OriginalLegacyStateRequest *,bool);\n",
 }
 for si in range(272, 483):
@@ -391,12 +393,17 @@ nld_o = FP / "NativeLegacyDisplay.o"
 cxx(gop_dir / "NativeLegacyDisplay.cpp", nld_o, extra=("-DNATIVE_LEGACY_MACOS=1", "-I", str(OUT), "-I", str(gop_dir)))
 objs.append(stage_late(nld_o, "NativeLegacyDisplay.cpp"))
 
-_, nld_syms, _, _, compiled_483 = parse_obj_syms_and_vtable(nld_o, "__ZTV19NativeLegacyDisplay", 483)
+nld_raw, nld_syms, nld_vt, nld_vsec, compiled_483 = parse_obj_syms_and_vtable(nld_o, "__ZTV19NativeLegacyDisplay", 483)
+for si in (470, 471):
+    w_val = struct.unpack_from("<Q", nld_raw, nld_vsec["fileoff"] + (nld_vt + 16 + si * 8 - nld_vsec["va"]))[0]
+    require(((w_val >> 32) & 0xFFFF) == slot_divs[si],
+            f"NativeLegacyDisplay slot {si} PAC diversity mismatch: {((w_val >> 32) & 0xFFFF):#x} != {slot_divs[si]:#x}")
 b26 = {
     "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": mfg_syms["__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass"],
     "__ZN25IOMobileFramebufferLegacyD2Ev": mfg_syms["__ZN25IOMobileFramebufferLegacyD2Ev"],
     "__ZN25IOMobileFramebufferLegacy10gMetaClassE": mfg_syms["__ZN25IOMobileFramebufferLegacy10gMetaClassE"],
     "__ZTV25IOMobileFramebufferLegacy": ztv_va,
+    "__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv": mfg_syms["__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv"],
     "_native_legacy_swap_info_dispatch": mfg_syms["__ZN25IOMobileFramebufferLegacy31swap_info_notify_dispatch_gatedEPNS_12SwapInfoBlobE"],
     "_native_legacy_relbufinfo_notify_dispatch": mfg_syms["__ZN25IOMobileFramebufferLegacy26relbufinfo_notify_dispatchEjyy"],
     "_native_legacy_hotplug_notify": mfg_syms["__ZN25IOMobileFramebufferLegacy14hotPlug_notifyEy"],

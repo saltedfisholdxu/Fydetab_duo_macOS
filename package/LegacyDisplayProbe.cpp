@@ -26,6 +26,10 @@ extern "C" IOService *native_gop_presenter_create(void);
 extern "C" bool native_gop_gpu_offer(IOService *, void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t);
 extern "C" void native_gop_presenter_set_source(IOService *, IOService *);
 extern "C" bool console_mirror __attribute__((weak_import));
+extern "C" volatile uint64_t fydetab_mali_submits __attribute__((weak_import));
+extern "C" volatile uint32_t fydetab_mali_bo_live __attribute__((weak_import));
+extern "C" volatile uint64_t fydetab_mali_bo_bytes __attribute__((weak_import));
+extern "C" uint64_t fydetab_klog_flushed_bytes(void) __attribute__((weak_import));
 
 // Board probes & drivers linked into kernel.macho
 extern "C" {
@@ -132,11 +136,15 @@ void native_legacy_vsync_observed(unsigned, unsigned) {}
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface) {
     if (accepted) native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
     else native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
-    native_legacy_swap_validation_calls = native_legacy_swap_validation_calls + 1;
+    const uint32_t n = __atomic_add_fetch(&native_legacy_swap_validation_calls, 1u, __ATOMIC_RELAXED);
     native_legacy_swap_validation_result = accepted;
     native_legacy_swap_validation_reason = reason;
     native_legacy_swap_request = reinterpret_cast<uintptr_t>(request);
     native_legacy_swap_surface = reinterpret_cast<uintptr_t>(surface);
+    if (n <= 6) {
+        IOLog("FydetabDisplay: swap val #%u accepted=%u reason=%u surf=%p\n",
+              static_cast<unsigned>(n), accepted ? 1u : 0u, reason, surface);
+    }
 }
 void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
     native_legacy_copy_bytes_last = bytes;
@@ -151,6 +159,10 @@ void native_legacy_transfer_observed(IOReturn status, const void *request, uint6
     native_legacy_transfer_status = status;
     native_legacy_transfer_request = reinterpret_cast<uintptr_t>(request);
     native_legacy_transfer_bytes = bytes;
+    if (n <= 6) {
+        IOLog("FydetabDisplay: transfer #%u status=0x%x bytes=%llu\n",
+              static_cast<unsigned>(n), static_cast<unsigned>(status), static_cast<unsigned long long>(bytes));
+    }
     if (n == 1 && status == kIOReturnSuccess && &console_mirror) {
         unsigned keep = 0;
         PE_parse_boot_argn("fydetab-vc-keep", &keep, sizeof(keep));
@@ -251,6 +263,38 @@ __attribute__((noreturn, noinline)) void native_legacy_backend_guard(unsigned sl
     native_legacy_guard_caller = reinterpret_cast<uintptr_t>(caller);
     panic("NativeLegacyDisplay: leaf=%u caller=%llx stage=%u PM=%u",
           slot, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(caller)), native_legacy_stage, native_legacy_pm_stage);
+}
+
+static void fydetabHeartbeatThread(void *, wait_result_t) {
+    unsigned keep = 0;
+    PE_parse_boot_argn("fydetab-vc-keep", &keep, sizeof(keep));
+    const uint32_t periodMs = keep ? 3000u : 5000u;
+    uint64_t startAbs = mach_absolute_time();
+    for (;;) {
+        IOSleep(periodMs);
+        const uint32_t xfers = __atomic_load_n(&native_legacy_transfer_calls, __ATOMIC_RELAXED);
+        if (!keep && xfers > 0) {
+            thread_terminate(current_thread());
+            return;
+        }
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - startAbs, &ns);
+        const uint64_t secs = ns / 1000000000ull;
+        const uint64_t subs = (&fydetab_mali_submits) ? __atomic_load_n(&fydetab_mali_submits, __ATOMIC_RELAXED) : 0ull;
+        const uint32_t boLive = (&fydetab_mali_bo_live) ? __atomic_load_n(&fydetab_mali_bo_live, __ATOMIC_RELAXED) : 0u;
+        const uint64_t boMib = (&fydetab_mali_bo_bytes) ? (__atomic_load_n(&fydetab_mali_bo_bytes, __ATOMIC_RELAXED) >> 20) : 0ull;
+        const uint64_t klogBytes = (&fydetab_klog_flushed_bytes) ? fydetab_klog_flushed_bytes() : 0ull;
+        printf("[fydetab +%llus] disp(val=%u/%u xfer=%u ret=%u) mali(sub=%llu bo=%u/%lluM) klog=%lluB\n",
+               static_cast<unsigned long long>(secs),
+               static_cast<unsigned>(native_legacy_swap_accepted_count),
+               static_cast<unsigned>(native_legacy_swap_rejected_count),
+               static_cast<unsigned>(xfers),
+               static_cast<unsigned>(native_legacy_retirement_calls),
+               static_cast<unsigned long long>(subs),
+               static_cast<unsigned>(boLive),
+               static_cast<unsigned long long>(boMib),
+               static_cast<unsigned long long>(klogBytes));
+    }
 }
 
 static void attachAppleDisplayObject(void *context, wait_result_t) {
@@ -427,6 +471,8 @@ void native_legacy_display_late_probe(void) {
                         thread_t dt = nullptr;
                         if (kernel_thread_start(attachAppleDisplayObject, display, &dt) == KERN_SUCCESS) thread_deallocate(dt);
                         else display->release();
+                        thread_t hb = nullptr;
+                        if (kernel_thread_start(fydetabHeartbeatThread, nullptr, &hb) == KERN_SUCCESS) thread_deallocate(hb);
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
                         return;
