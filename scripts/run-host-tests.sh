@@ -7,22 +7,22 @@ DEVICE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/fydetab-macos-tests.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "== [1/7] SwPacTests (3-tier Software PAC emulator) =="
+echo "== [1/10] SwPacTests (3-tier Software PAC emulator) =="
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/SwPac/SwPacTests.c" -o "$TMP/swpac-tests"
 "$TMP/swpac-tests"
 
-echo "== [2/7] SwPacPatcherTests (Tier-2 userspace patcher) =="
+echo "== [2/10] SwPacPatcherTests (Tier-2 userspace patcher) =="
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/SwPac/SwPacPatcherTests.c" -o "$TMP/swpac-patcher-tests"
 "$TMP/swpac-patcher-tests"
 
-echo "== [3/7] test-rewrite-arm64e-pac.py (Tier-1 offline de-PAC rewriter) =="
+echo "== [3/10] test-rewrite-arm64e-pac.py (Tier-1 offline de-PAC rewriter) =="
 python3 "$DEVICE/scripts/test-rewrite-arm64e-pac.py"
 
-echo "== [4/7] test-sdmmc-host.cpp (RK3588 DW-MSHC + write-range gating + PackedSeed) =="
+echo "== [4/10] test-sdmmc-host.cpp (RK3588 DW-MSHC + write-range gating + PackedSeed) =="
 c++ -std=c++17 -Wall -Wextra -Werror "$DEVICE/package/Rk3588Sdmmc/tests/test-sdmmc-host.cpp" -o "$TMP/test-sdmmc"
 "$TMP/test-sdmmc"
 
-echo "== [5/7] Zero-Brick eMMC redline, ADT interrupt rule, ASCII EFI titles, and <1000B cmdline checks =="
+echo "== [5/10] Zero-Brick eMMC redline, ADT interrupt rule, ASCII EFI titles, and <1000B cmdline checks =="
 python3 - "$DEVICE" <<'PY'
 import re, sys, tomllib
 from pathlib import Path
@@ -97,7 +97,7 @@ esp_src = (dev / "scripts/pack-fydetab-macos-esp.sh").read_text()
 if '"cpumask", "1"' in esp_src or '"cpumask", "16"' not in esp_src:
     sys.exit("FAIL: pack-fydetab-macos-esp.sh safe-1cpu must use cpumask=16 (boot CPU cpu4 bit 4)")
 series_lines = [l.strip() for l in (dev / "patches/xnu-12377/series").read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
-for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch", "35-fydetab-cons-ops-index-writable.patch", "36-fydetab-panic-klog-flush.patch", "37-fydetab-range-file-backed.patch"):
+for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch", "35-fydetab-cons-ops-index-writable.patch", "36-fydetab-panic-klog-flush.patch", "37-fydetab-range-file-backed.patch", "38-fydetab-login-fatal-signal.patch"):
     if req_patch not in series_lines:
         sys.exit(f"FAIL: {req_patch} missing from patches/xnu-12377/series")
 wcomb_patch = (dev / "patches/xnu-12377/32-rk3588-wcomb-lower-dram.patch").read_text()
@@ -171,35 +171,21 @@ ns = {"re": re}
 exec(m_helper.group(1), ns)
 merge_fn = ns["merge_dualboot_toml"]
 
-sample_snippet = """# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---
-[[entry]]
-id = "macos-gui"
-title = "macOS 27.3 (SW-PAC)"
-type = "xnu"
-path = "Payloads-macos27/kernel.macho"
-initrd = "Payloads-macos27/scratch-data.img"
-args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata"
-
-[[entry]]
-id = "macos-safe-1cpu"
-title = "macOS 27.3 (1 CPU Safe)"
-type = "xnu"
-path = "Payloads-macos27/kernel.macho"
-initrd = "Payloads-macos27/scratch-data.img"
-args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata smp=0 cpumask=16"
-
-[[entry]]
-id = "macos-init-data"
-title = "macOS 27.3 (Reset Data)"
-confirm = "Erase macOS Data on macos_userdata and re-seed? (iPadOS is untouched)"
-confirm_titles = ["Reset macOS Data and boot"]
-confirm_args = ["data-reset=1"]
-type = "xnu"
-path = "Payloads-macos27/kernel.macho"
-initrd = "Payloads-macos27/scratch-data.img"
-args = "-v sw-pac=canonical sdmmc-gpt-part=macos_userdata"
-# --- END Fydetab Duo macOS 27.3 Dual-Boot ---
-"""
+# Exercise the actual packer's argument variants and overlay with the board defaults.
+menu_ns = {"base_args": cmdline}
+exec(esp_src[esp_src.index("def replace_arg("):esp_src.index("new_toml = ")], menu_ns)
+exec(esp_src[esp_src.index("dual_snippet = "):esp_src.index('(dual_dir / "dualboot-entries.toml")')], menu_ns)
+sample_snippet = menu_ns["dual_snippet"]
+mac_ids = ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data", "macos-bound-log"]
+mac_entries = tomllib.loads(sample_snippet)["entry"]
+if [e["id"] for e in mac_entries] != mac_ids:
+    sys.exit("FAIL: unexpected macOS menu order")
+for e in mac_entries:
+    for extra in [""] + e.get("confirm_args", []):
+        if len((e["args"] + " " + extra).strip().encode("ascii")) >= 1000:
+            sys.exit(f"FAIL: command line too long for {e['id']}")
+if mac_entries[-1]["args"].split() != mac_entries[1]["args"].split() + ["mali-panvk-fpk=bound"]:
+    sys.exit("FAIL: Bound FPK Log must match Live Log except for FPK")
 
 legacy_ipados = """version = 1
 [boot]
@@ -247,9 +233,9 @@ if p1["boot"]["default"] != "xnu-gui-log":
     sys.exit(f"FAIL: dualboot merge clobbered default: {p1['boot']!r}")
 if p1.get("ui") != {"theme": "oc-like", "layout": "auto", "scale": 5, "logo": True}:
     sys.exit(f"FAIL: dualboot merge unexpected [ui]: {p1.get('ui')!r}")
-if ids1 != ["xnu", "xnu-gui-log", "macos-gui", "macos-safe-1cpu", "macos-init-data", "xnu-diag", "reset", "shutdown"]:
+if ids1 != ["xnu", "xnu-gui-log", *mac_ids, "xnu-diag", "reset", "shutdown"]:
     sys.exit(f"FAIL: dualboot merge wrong entry order: {ids1!r}")
-for mac_id in ("macos-gui", "macos-safe-1cpu", "macos-init-data"):
+for mac_id in mac_ids:
     slot = ids1.index(mac_id) + 1
     if slot > 9:
         sys.exit(f"FAIL: {mac_id} landed at slot {slot} (>9 hotkey limit)")
@@ -272,13 +258,13 @@ if p3.get("ui") != {"theme": "oc-like", "layout": "auto", "scale": 5, "logo": Tr
 no_gui_ipados = legacy_ipados.replace('id = "xnu-gui-log"', 'id = "xnu-other"')
 p4 = tomllib.loads(merge_fn(no_gui_ipados, sample_snippet))
 ids4 = [e["id"] for e in p4["entry"]]
-if ids4[-5:] != ["macos-gui", "macos-safe-1cpu", "macos-init-data", "reset", "shutdown"]:
+if ids4[-(len(mac_ids) + 2):] != [*mac_ids, "reset", "shutdown"]:
     sys.exit(f"FAIL: dualboot merge fallback order wrong: {ids4!r}")
 
-print(f"PASS: fydeos-lan-flash-macos.sh dualboot merge verified (order={ids1[:5]}, idempotent, [ui] upsert + extra-key preservation)")
+print(f"PASS: fydeos-lan-flash-macos.sh dualboot merge verified (order={ids1[:7]}, idempotent, [ui] upsert + extra-key preservation)")
 PY
 
-echo "== [6/7] Darwin Mach-O inline asm ';' guardrail =="
+echo "== [6/10] Darwin Mach-O inline asm ';' guardrail =="
 python3 - "$DEVICE/package" <<'PY'
 import re, sys
 from pathlib import Path
@@ -303,7 +289,7 @@ if bad:
 print("PASS: zero ';' separators in package/ inline asm")
 PY
 
-echo "== [7/7] LinkStubs.c ABI & non-blocking fence contract test =="
+echo "== [7/10] LinkStubs.c ABI & non-blocking fence contract test =="
 cat > "$TMP/test-link-stubs.c" <<'EOF'
 #include <assert.h>
 #include <stdbool.h>
@@ -350,12 +336,16 @@ EOF
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/LinkStubs.c" "$TMP/test-link-stubs.c" -o "$TMP/test-link-stubs"
 "$TMP/test-link-stubs"
 
-echo "== [8/9] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
+echo "== [8/10] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror "$DEVICE/package/FydetabUsb/tests/test-usb-hid-host.cpp" -o "$TMP/test-usb-hid"
 "$TMP/test-usb-hid"
 
-echo "== [9/9] test-vop-fence-host.cpp (VOP2 direct-scanout Mali fence state machine, ASan+UBSan) =="
+echo "== [9/10] test-vop-fence-host.cpp (VOP2 direct-scanout Mali fence state machine, ASan+UBSan) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined "$DEVICE/package/FydetabVopDirect/tests/test-vop-fence-host.cpp" -o "$TMP/test-vop-fence"
 "$TMP/test-vop-fence"
 
-echo "ALL 9 HOST TEST SUITES & GUARDRAILS PASSED!"
+echo "== [10/10] Mali CSF register and cache-flush contract (ASan+UBSan) =="
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I"$DEVICE/package/Mali" "$DEVICE/tests/test-mali-job.cpp" -o "$TMP/test-mali-job"
+"$TMP/test-mali-job"
+
+echo "ALL 10 HOST TEST SUITES & GUARDRAILS PASSED!"

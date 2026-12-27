@@ -41,6 +41,7 @@
 #include <string.h>
 
 #include "mali_uapi.h"
+#include "CsfJob.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #if defined(FYDETAB_MACOS27)
@@ -667,20 +668,16 @@ constexpr uint64_t kRingVa = 0x20000000ULL, kDataVa = 0x20010000ULL, kCodeVa = 0
 // anything above it was seen as address & 0x0fffffff by the firmware (0x10001000 -> a write fault at 0x1000).
 constexpr uint32_t kQueueVa = 0x04100000, kSuspendVa = 0x04110000, kProtmVa = 0x04200000;
 
-// Command stream instructions, 64 bit each, opcode in the top byte (Mesa's v10.xml). r0/r1 hold an address, r2.. data.
-constexpr uint64_t csMove48(unsigned dst, uint64_t imm) { return (1ull << 56) | (static_cast<uint64_t>(dst) << 48) | (imm & 0xffffffffffffull); }
-constexpr uint64_t csMove32(unsigned dst, uint32_t imm) { return (2ull << 56) | (static_cast<uint64_t>(dst) << 48) | imm; }
-constexpr uint64_t csWait(unsigned mask) { return (3ull << 56) | (static_cast<uint64_t>(mask) << 16); }
+using mali_csf::csMove48;
+using mali_csf::csMove32;
+using mali_csf::csWait;
+using mali_csf::csFlushCaches;
 constexpr uint64_t csStore(unsigned base, unsigned addr, unsigned mask, unsigned offset) {
   return (21ull << 56) | (static_cast<uint64_t>(base) << 48) | (static_cast<uint64_t>(addr) << 40) | (static_cast<uint64_t>(mask) << 16) | (offset & 0xffff);
 }
 constexpr uint64_t csSetSb(unsigned endpoint, unsigned other) { return (23ull << 56) | endpoint | (other << 4); }
 constexpr uint64_t csReqResource(unsigned mask) { return (34ull << 56) | mask; }   // bit 0 compute, 1 fragment, 2 tiler, 3 idvs
 // RUN_COMPUTE: task increment [13:0], task axis [15:14] (0 = X), the four resource selects at 40/42/44/46 (all 0 = the ones just set).
-// FLUSH_CACHE2: L2 [3:0], load/store cache [7:4] (1 clean, 3 clean + invalidate), others [11:8] (2 invalidate), latest flush id register [47:40] (a register holding 0 = always flush), signal slot [51:48].
-constexpr uint64_t csFlushCaches(unsigned l2, unsigned lsc, unsigned others, unsigned idReg, unsigned signalSlot) {
-  return (36ull << 56) | l2 | (lsc << 4) | (others << 8) | (static_cast<uint64_t>(idReg) << 40) | (static_cast<uint64_t>(signalSlot) << 48);
-}
 constexpr uint64_t csRunCompute(unsigned increment, unsigned axis) { return (4ull << 56) | (increment & 0x3fff) | (static_cast<uint64_t>(axis) << 14); }
 
 // The shader, assembled from shader/store.asm (Mesa's valhall/asm.py): r0 = a value, r2:r3 = an address, store it, end.
@@ -885,7 +882,7 @@ constexpr unsigned kAsCount = 8, kMaxGroups = 8, kMaxQueues = 4, kCtxPtPages = 1
 constexpr unsigned kMaxCtx = 48, kMaxGroupObjs = 64, kNoSlot = ~0u;
 constexpr uint64_t kKernelVaBase = 0x7ff000000000ULL;   // kernel-chosen objects (rings, syncobjs) live below 2^47, away from what a client maps
 constexpr uint32_t kMcuSharedEnd = kSharedVa + 0x04000000;
-constexpr unsigned kJobSlots = 16, kJobBytes = kJobSlots * 8;   // Panthor pads every job to two cache lines
+constexpr unsigned kJobBytes = mali_csf::kJobSlots * sizeof(uint64_t);
 
 void memFree(Mem &m) {
   if (!m.md) return;
@@ -1026,7 +1023,7 @@ void boFree(Bo *bo) {
 }
 void boRelease(Bo *bo) { if (bo && --bo->refs == 0) boFree(bo); }
 
-Bo *boCreate(size_t size, void *owner) {
+Bo *boCreate(size_t size, void *owner, bool allowPool = true) {
   size = (size + 0xfff) & ~static_cast<size_t>(0xfff);
   if (!size || size > (1ull << 32)) return nullptr;
   Bo *bo = IONewZero(Bo, 1);
@@ -1040,7 +1037,7 @@ Bo *boCreate(size_t size, void *owner) {
   static unsigned contigOn = 99;
   if (contigOn == 99) { unsigned v = 1; PE_parse_boot_argn("mali-contig", &v, sizeof v); contigOn = v ? 1 : 0; }
   bool prepared = false;
-  if (bo->pages && contigOn && owner && size >= kGranule && gBoPool.g) {
+  if (allowPool && bo->pages && contigOn && owner && size >= kGranule && gBoPool.g) {
     const unsigned count = static_cast<unsigned>((size + kGranule - 1) / kGranule);
     unsigned *idx = IONewData(unsigned, count);
     IOAddressRange *ranges = IONewData(IOAddressRange, count);
@@ -1116,7 +1113,8 @@ Bo *boCreateHost(task_t task, uint64_t ptr, uint64_t size, void *owner) {
   // the file held when the buffer was made; the memory of such a mapping does not change under a reader (the application's own, writable, memory
   // and every IOSurface are not a vnode pager's and are pinned as before).
   if (evb10_range_is_file_backed(task, ptr, size)) {
-    Bo *copy = boCreate(static_cast<size_t>(size), owner);
+    // readBytes needs a contiguous kernel VA. Pooled BOs have only a range list.
+    Bo *copy = boCreate(static_cast<size_t>(size), owner, false);
     if (!copy) return refuse("no memory for the copy of a file's pages");
     IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(ptr, size, static_cast<IOOptionBits>(kIODirectionOut), task);
     IOByteCount got = 0;
@@ -1799,7 +1797,6 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
 
   const unsigned regs = (c.ctl->features & 0xff) + 1;
   if (regs < 8) return false;
-  const uint64_t addrReg = regs - 4, valReg = addrReg + 2;
   const unsigned waitAll = (1u << ((c.ctl->features >> 8) & 0xff)) - 1;
   const uint64_t syncVa = g.syncVa + q * 16;
   // mali-postflush=1: after the user's stream has finished (WAIT all), clean the GPU's L2 and load/store caches into memory before the
@@ -1815,25 +1812,8 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
 #endif
     PE_parse_boot_argn("mali-postflush", &postFlush, sizeof postFlush);
   }
-  const uint64_t zeroReg = addrReg - 1;
-  uint64_t instrs[kJobSlots] = {};
-  unsigned n = 0;
-  instrs[n++] = (2ull << 56) | (valReg << 48) | latestFlush;                       // MOV32 val, latest_flush
-  instrs[n++] = (36ull << 56) | (valReg << 40) | 0x233;                            // FLUSH_CACHE2.clean_inv_all.no_wait.signal(0) val
-  instrs[n++] = (1ull << 56) | (addrReg << 48) | csVa;                             // MOV48 addr, cs.start
-  instrs[n++] = (2ull << 56) | (valReg << 48) | csSize;                            // MOV32 val, cs.size
-  instrs[n++] = (3ull << 56) | (1u << 16);                                         // WAIT(0): the flush
-  instrs[n++] = (32ull << 56) | (addrReg << 40) | (valReg << 32);                  // CALL addr, val
-  instrs[n++] = (1ull << 56) | (addrReg << 48) | syncVa;                           // MOV48 addr, sync_addr
-  instrs[n++] = (1ull << 56) | (valReg << 48) | 1;                                 // MOV48 val, 1
-  instrs[n++] = (3ull << 56) | (static_cast<uint64_t>(waitAll) << 16);             // WAIT(all)
-  if (postFlush) {
-    instrs[n++] = (2ull << 56) | (zeroReg << 48);                                  // MOV32 zero, 0 (a flush id register holding 0 always flushes)
-    instrs[n++] = csFlushCaches(1, 1, 0, static_cast<unsigned>(zeroReg), 0);       // FLUSH_CACHE2: L2 clean, load/store cache clean, signal(0)
-    instrs[n++] = (3ull << 56) | (1u << 16);                                       // WAIT(0): the flush
-  }
-  instrs[n++] = (51ull << 56) | (addrReg << 40) | (valReg << 32) | 1;              // SYNC_ADD64.system_scope.nowait addr, val
-  instrs[n++] = (47ull << 56);                                                     // ERROR_BARRIER
+  uint64_t instrs[mali_csf::kJobSlots];
+  mali_csf::encodeJob(instrs, regs, waitAll, csVa, csSize, latestFlush, syncVa, postFlush != 0);
   const uint64_t start = qu.insert & (qu.ringSize - 1);
   const size_t first = (qu.ringSize - start) < kJobBytes ? (qu.ringSize - start) : kJobBytes;
   memcpy(qu.ring.kva + start, instrs, first);
@@ -2176,7 +2156,7 @@ void fillInfo(mali_dev_info &i) {
   i.core_features = gpu(kCoreFeatures);
   SlotView s; CsView c;
   i.csg_slot_count = gGlbControl->groupNum;
-  i.unpreserved_cs_reg_count = 4;
+  i.unpreserved_cs_reg_count = mali_csf::kKernelRegs;
   if (slotView(0, s) && csView(s, 0, c)) {
     i.cs_slot_count = s.ctl->streamNum;
     i.cs_reg_count = (c.ctl->features & 0xff) + 1;
@@ -2293,6 +2273,13 @@ void MaliClient::releaseAll() {
     if (gCtx[i].used && gCtx[i].owner == this) ctxDestroy(&gCtx[i]);
   for (unsigned h = 0; bos && h < boCap; ++h)
     if (bos[h]) { boRelease(bos[h]); bos[h] = nullptr; }
+  // Process death can skip BO_DESTROY for every remaining handle. releaseAll()
+  // runs again from free(), so consume the outstanding balance exactly once.
+#if defined(FYDETAB_MACOS27)
+  __atomic_sub_fetch(&fydetab_mali_bo_bytes, boLiveBytes, __ATOMIC_RELAXED);
+  __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
+#endif
+  boLiveBytes = boHostBytes = 0;
   boLive = 0;
   memset(boClass, 0, sizeof boClass);
   IOLockUnlock(gLock);
@@ -2639,7 +2626,9 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       NEED_IN(mali_bo_destroy_in, i);
       Bo *bo = boFor(i.handle);
       if (!bo) return kIOReturnBadArgument;
-      if (!bo->host && !bo->hostCopy) {
+      if (bo->host || bo->hostCopy) {
+        boHostBytes -= bo->size;
+      } else {
         boLiveBytes -= bo->size;
 #if defined(FYDETAB_MACOS27)
         __atomic_sub_fetch(&fydetab_mali_bo_bytes, bo->size, __ATOMIC_RELAXED);

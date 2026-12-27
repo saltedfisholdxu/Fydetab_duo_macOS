@@ -1,0 +1,36 @@
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -115,6 +115,10 @@
+ #include <mach/exception.h>
+ #include <mach/task.h>
+ #include <mach/thread_act.h>
++#if defined(__arm64__)
++#include <mach/arm/thread_status.h>
++extern struct arm_saved_state *get_user_regs(thread_t);
++#endif
+ #include <libkern/OSAtomic.h>
+ 
+ #include <sys/sdt.h>
+@@ -3111,6 +3115,22 @@
+ 			p->p_sigacts.ps_sig = signum;
+ 			proc_signalend(p, 1);
+ 			proc_unlock(p);
++#if defined(__arm64__)
++			/* Preserve the original fatal signal before any core dump decision.
++			 * Do not read user memory or emit login input or general-purpose registers. */
++			if (strcmp(p->p_comm, "WindowServer") == 0 ||
++			    strcmp(p->p_comm, "SecurityAgent") == 0 ||
++			    strcmp(p->p_comm, "loginwindow") == 0) {
++				const arm_saved_state_t *ss = get_user_regs(current_thread());
++				printf("fydetab: login-fatal %s[%d] sig=%d exc=%d code=%#llx pc=%#llx lr=%#llx esr=%#llx far=%#llx\n",
++				    p->p_comm, proc_pid(p), signum, ut->uu_exception,
++				    (unsigned long long)ut->uu_code,
++				    ss ? (unsigned long long)get_saved_state_pc(ss) : 0ULL,
++				    ss ? (unsigned long long)get_saved_state_lr(ss) : 0ULL,
++				    ss ? (unsigned long long)get_saved_state_esr(ss) : 0ULL,
++				    ss ? (unsigned long long)get_saved_state_far(ss) : 0ULL);
++			}
++#endif
+ #if CONFIG_COREDUMP || CONFIG_UCOREDUMP
+ 			/*
+ 			 * For now, driver dumps are only performed by xnu.

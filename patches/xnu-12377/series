@@ -31,3 +31,4 @@
 35-fydetab-cons-ops-index-writable.patch
 36-fydetab-panic-klog-flush.patch
 37-fydetab-range-file-backed.patch
+38-fydetab-login-fatal-signal.patch

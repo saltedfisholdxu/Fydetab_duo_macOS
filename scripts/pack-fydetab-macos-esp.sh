@@ -97,6 +97,9 @@ def replace_arg(line: str, key: str, val: str) -> str:
 
 # RK3588S boot core is A55 cpu4 (bit 4 = 16); cpumask=1 disables the boot CPU and panics arm_init.c:662.
 live_log_args = replace_arg(base_args, "fydetab-vc-keep", "1")
+# Keep the standard menu positions. Only change WindowServer's forward pixel
+# kill rule in the diagnostic entry so it can be compared with Live Log.
+bound_args = replace_arg(live_log_args, "mali-panvk-fpk", "bound")
 safe_args = replace_arg(replace_arg(base_args, "smp", "0"), "cpumask", "16")
 
 new_toml = f'''version = 1
@@ -144,6 +147,14 @@ type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
 args = "{base_args}"
+
+[[entry]]
+id = "macos-bound-log"
+title = "macOS 27.3 (Bound FPK Log)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "{bound_args}"
 
 [[entry]]
 id = "reset"
@@ -203,6 +214,14 @@ type = "xnu"
 path = "Payloads-macos27/kernel.macho"
 initrd = "Payloads-macos27/scratch-data.img"
 args = "{base_args}"
+
+[[entry]]
+id = "macos-bound-log"
+title = "macOS 27.3 (Bound FPK Log)"
+type = "xnu"
+path = "Payloads-macos27/kernel.macho"
+initrd = "Payloads-macos27/scratch-data.img"
+args = "{bound_args}"
 # --- END Fydetab Duo macOS 27.3 Dual-Boot ---
 '''
 (dual_dir / "dualboot-entries.toml").write_text(dual_snippet)
@@ -211,7 +230,7 @@ PY
 
 echo "== [3/3] Running 4-Gate Hard Verification on $PAYLOAD_IMG =="
 python3 - "$PAYLOAD_IMG" "$PAYLOAD_JSON" "$KERNEL_SWPAC" "$TRUST_CACHE" "$DATA_RAMDISK" "$BOOTSHIM_ADDON" "$DUALBOOT_DIR" <<'PY'
-import hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, tomllib
+import hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, tomllib, zlib
 
 payload_img, payload_json, kernel_macho, trust_cache, data_ramdisk, gpu_addon, dualboot_dir = sys.argv[1:8]
 
@@ -244,12 +263,25 @@ if len(addon_raw) < 24 or addon_raw[:8] != b"NGPUADD2":
 acount, _, atotal = struct.unpack_from("<IIQ", addon_raw, 8)
 if atotal != len(addon_raw):
     raise SystemExit("FATAL [Gate 1b]: NGPUADD2 length mismatch")
+# Check the binaries being shipped. A menu with an unsupported FPK switch
+# would silently exercise the same code path for both comparison runs.
+fpk_markers = {
+    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal": (b"mali-panvk-fpk", b"PANVK_FPK"),
+    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/libvulkan_panfrost.dylib": (b"PANVK_FPK", b"bound\0"),
+}
 names, at = [], 24
 for _ in range(acount):
-    nlen, _, _, packed = struct.unpack_from("<IIQQ", addon_raw, at)
+    nlen, _, raw_len, packed = struct.unpack_from("<IIQQ", addon_raw, at)
     at += 24
     names.append(addon_raw[at : at + nlen - 1].decode("utf-8", "replace"))
-    at += ((nlen + 7) & ~7) + ((packed + 7) & ~7)
+    at += (nlen + 7) & ~7
+    if names[-1] in fpk_markers:
+        binary = zlib.decompress(addon_raw[at:at + packed])
+        if len(binary) != raw_len or not all(marker in binary for marker in fpk_markers[names[-1]]):
+            raise SystemExit(f"FATAL [Gate 1b]: missing FPK diagnostic support in {names[-1]}")
+    at += (packed + 7) & ~7
+if at != len(addon_raw) or len(set(names)) != len(names):
+    raise SystemExit("FATAL [Gate 1b]: invalid NGPUADD2 layout or duplicate entry")
 required_addon = [
     "bootshim/apfs_boot_util",
     "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal",
@@ -355,9 +387,9 @@ if len(entries) > max_rows_portrait or len(entries) > max_rows_landscape:
         f"FATAL [Gate 4]: menu clipping detected! entries={len(entries)}, "
         f"MaxRows(1600x2560)={max_rows_portrait}, MaxRows(2560x1600)={max_rows_landscape}"
     )
-if 12 > max_rows_portrait or 12 > max_rows_landscape:
+if min(max_rows_portrait, max_rows_landscape) < 14:
     raise SystemExit(
-        f"FATAL [Gate 4]: [ui] clips 12-entry dual-boot menu! "
+        f"FATAL [Gate 4]: [ui] clips 14-entry dual-boot menu! "
         f"MaxRows(1600x2560)={max_rows_portrait}, MaxRows(2560x1600)={max_rows_landscape}"
     )
 
@@ -386,8 +418,12 @@ def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
         mask_val = int(m_mask.group(1), 0)
         if (mask_val & 0x10) == 0:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} cpumask={m_mask.group(1)} disables RK3588S boot CPU cpu4 (bit 4)!")
+    if any(a.split("=", 1)[0] == "data-reset" for a in args.split()):
+        raise SystemExit(f"FATAL [Gate 4]: unconfirmed data-reset in {eid!r}")
+    if eid != "macos-init-data" and e.get("confirm_args"):
+        raise SystemExit(f"FATAL [Gate 4]: unexpected confirm_args in {eid!r}")
     if eid == "macos-init-data":
-        if not e.get("confirm") or not e.get("confirm_titles") or not e.get("confirm_args"):
+        if not e.get("confirm") or not e.get("confirm_titles") or e.get("confirm_args") != ["data-reset=1"]:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing confirm/confirm_titles/confirm_args")
     return n
 
@@ -407,8 +443,17 @@ if "# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---" not in dual_raw or "# --- 
 dual_parsed = tomllib.loads("version = 1\n" + dual_raw)
 dual_entries = dual_parsed.get("entry") or []
 dual_ids = [e.get("id") for e in dual_entries]
-if dual_ids != ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data"]:
-    raise SystemExit(f"FATAL [Gate 4]: dualboot-entries.toml IDs={dual_ids!r} != ['macos-gui', 'macos-live-log', 'macos-safe-1cpu', 'macos-init-data']")
+expected_ids = ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data", "macos-bound-log"]
+if dual_ids != expected_ids or ids != expected_ids + ["reset", "shutdown"]:
+    raise SystemExit(f"FATAL [Gate 4]: wrong menu order {ids!r} / {dual_ids!r}")
+for menu in (entries, dual_entries):
+    by_id = {e["id"]: e for e in menu}
+    live = by_id["macos-live-log"]["args"].split()
+    bound = by_id["macos-bound-log"]
+    if bound.get("confirm_args") or bound["args"].split() != live + ["mali-panvk-fpk=bound"]:
+        raise SystemExit("FATAL [Gate 4]: Bound FPK Log must only change the FPK rule")
+    if any(arg.startswith("mali-panvk-fpk=") for e in menu if e is not bound for arg in e.get("args", "").split()):
+        raise SystemExit("FATAL [Gate 4]: FPK override outside the diagnostic entry")
 for e in dual_entries:
     max_len = max(max_len, check_macos_xnu_entry(e, "Payloads-macos27", "dualboot"))
 
