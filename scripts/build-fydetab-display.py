@@ -389,8 +389,108 @@ for si in range(272, 483):
 macos_abi += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x23a0,"Actual 26C5035r instance extent");\n'
 (OUT / "OriginalLegacyFramebufferABI.h").write_text(macos_abi)
 
+# Stage a board-adapted copy of NativeLegacyDisplay.cpp (leaving upstream refs/UniXNU untouched):
+#  1. Use registered NativeDpuBackendOps (FydetabVopDirect RK3588 VOP2) without ever mapping Qualcomm MDP 0xae01000.
+#  2. Map bootMapping with kIOMapWriteCombineCache instead of kIOMapInhibitCache (5-10x faster fallback & console scroll).
+#  3. Default legacy-relbuf-info to 0 so 26C5035r IOMFB stops logging "dropped release buffer info" on every frame.
+nld_stage_dir = FP / "nld-src"
+nld_stage_dir.mkdir(parents=True, exist_ok=True)
+nld_src_staged = nld_stage_dir / "NativeLegacyDisplay.cpp"
+nld_src_text = (gop_dir / "NativeLegacyDisplay.cpp").read_text(encoding="utf-8")
+
+nld_patches = [
+    (
+        "skip Qualcomm 0xae01000 MDP MMIO in startDirect()",
+        '''        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+        if(memory)memory->release();
+        IOWorkLoop *loop=getWorkLoop();
+        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;
+        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;
+        if(!mdpMap || !addedLatch) {
+            if(addedLatch)loop->removeEventSource(latchTimer);
+            if(addedFence)loop->removeEventSource(fenceTimer);
+            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+        }
+        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        if(ops) {
+            uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+            if(ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+                backendActive=true;
+            }
+        }''',
+        '''        const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        IOWorkLoop *loop=getWorkLoop();
+        latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+        const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;
+        const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;
+        if(!ops || !ops->start || !addedLatch) {
+            if(addedLatch)loop->removeEventSource(latchTimer);
+            if(addedFence)loop->removeEventSource(fenceTimer);
+            OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+        }
+        mdp=nullptr;
+        {
+            uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+            if(ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+                backendActive=true;
+            } else {
+                loop->removeEventSource(latchTimer);
+                loop->removeEventSource(fenceTimer);
+                OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+                publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+            }
+        }''',
+    ),
+    (
+        "guard null mdp in flip()",
+        '''        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
+        __asm__ volatile("dsb sy" ::: "memory");
+        mdp[kCtlFlush/4]=0x3;
+        __asm__ volatile("dsb sy" ::: "memory");''',
+        '''        if(mdp) {
+            for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
+            __asm__ volatile("dsb sy" ::: "memory");
+            mdp[kCtlFlush/4]=0x3;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }''',
+    ),
+    (
+        "guard null mdp in latchTick()",
+        '''        const uint32_t flush=mdp[kCtlFlush/4];
+        bool pending=(flush&0x3)!=0;''',
+        '''        const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
+        bool pending=(flush&0x3)!=0;''',
+    ),
+    (
+        "default legacy-relbuf-info=0 to stop per-frame IOMFB drop spam",
+        '''            static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-relbuf-info";
+            unsigned v=1;PE_parse_boot_argn(kArg,&v,sizeof v);
+            cached=(v!=0)?1:0;''',
+        '''            static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-relbuf-info";
+            unsigned v=0;PE_parse_boot_argn(kArg,&v,sizeof v);
+            cached=(v!=0)?1:0;''',
+    ),
+    (
+        "map GOP bootMapping as Write-Combine",
+        '''        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);''',
+        '''        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);''',
+    ),
+]
+for label, old, new in nld_patches:
+    require(nld_src_text.count(old) == 1, f"NativeLegacyDisplay board patch failed ({label}): count={nld_src_text.count(old)}")
+    nld_src_text = nld_src_text.replace(old, new, 1)
+require("withRange(0xae01000" not in nld_src_text, "NativeLegacyDisplay staged source still maps Qualcomm 0xae01000")
+nld_src_staged.write_text(nld_src_text, encoding="utf-8")
+
 nld_o = FP / "NativeLegacyDisplay.o"
-cxx(gop_dir / "NativeLegacyDisplay.cpp", nld_o, extra=("-DNATIVE_LEGACY_MACOS=1", "-I", str(OUT), "-I", str(gop_dir)))
+cxx(nld_src_staged, nld_o, extra=("-DNATIVE_LEGACY_MACOS=1", "-I", str(OUT), "-I", str(gop_dir)))
 objs.append(stage_late(nld_o, "NativeLegacyDisplay.cpp"))
 
 nld_raw, nld_syms, nld_vt, nld_vsec, compiled_483 = parse_obj_syms_and_vtable(nld_o, "__ZTV19NativeLegacyDisplay", 483)

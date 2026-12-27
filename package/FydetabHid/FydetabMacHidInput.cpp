@@ -26,6 +26,7 @@
 extern "C" void native_hid_input_observed(unsigned, int);
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
+extern "C" void fydetab_vop_console_toggle(void) __attribute__((weak_import));
 
 extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
@@ -33,6 +34,9 @@ extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[1
 
 extern volatile uint32_t native_usb_kbd_seq __attribute__((weak_import));
 extern volatile uint8_t native_usb_kbd[8] __attribute__((weak_import));
+extern volatile uint32_t native_usb_kbd_head __attribute__((weak_import));
+extern volatile uint32_t native_usb_kbd_tail __attribute__((weak_import));
+extern volatile uint8_t native_usb_kbd_ring[fydetabusb::kKbdRingCap][8] __attribute__((weak_import));
 extern volatile uint32_t native_usb_consumer_seq __attribute__((weak_import));
 extern volatile uint8_t native_usb_consumer_bits __attribute__((weak_import));
 extern volatile uint32_t native_usb_mouse_head __attribute__((weak_import));
@@ -207,6 +211,8 @@ class FydetabMacHidInput : public IOHIDDevice {
     uint32_t saradcBits = 0;
     uint32_t folioBits = 0;
     bool volumeChordDown = false;
+    bool kbdConsoleKeyHeld = false;
+    int mouseRot = 90;
 
     int prevIds[kTouchFingers] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     uint16_t prevX[kTouchFingers] = {}, prevY[kTouchFingers] = {};
@@ -334,13 +340,38 @@ class FydetabMacHidInput : public IOHIDDevice {
         }
     }
 
+    void emitKeyboardReport(const uint8_t raw[8]) {
+        unsigned char report[9] = {1, raw[0], raw[1], 0, 0, 0, 0, 0, 0};
+        const bool ctrlHeld = (raw[0] & 0x11u) != 0;
+        const bool altHeld = (raw[0] & 0x44u) != 0;
+        bool consoleKeyNow = false;
+        unsigned outIdx = 0;
+        for (unsigned i = 2; i < 8; ++i) {
+            const uint8_t key = raw[i];
+            // Map F12 (0x45), PrtScr (0x46), or Ctrl+Alt+L (0x0F) to live VOP2 console toggle.
+            if (key == 0x45u || key == 0x46u || (ctrlHeld && altHeld && key == 0x0fu)) {
+                consoleKeyNow = true;
+                continue;
+            }
+            report[3 + outIdx++] = key;
+        }
+        if (consoleKeyNow && !kbdConsoleKeyHeld) {
+            if (&fydetab_vop_console_toggle) fydetab_vop_console_toggle();
+        }
+        kbdConsoleKeyHeld = consoleKeyNow;
+        const IOReturn rc = sendBytes(report, sizeof(report));
+        native_hid_input_observed(3, rc);
+    }
+
     void pollUsbInputs() {
         if (role == kRoleMouse) {
             if (&native_usb_mouse_ring && &native_usb_mouse_head && &native_usb_mouse_tail) {
                 uint8_t btn = 0;
-                int8_t dx = 0, dy = 0, wheel = 0;
-                for (unsigned n = 0; n < 16 && fydetabusb::mouseRingPop(native_usb_mouse_ring, &native_usb_mouse_head,
-                                                                        &native_usb_mouse_tail, &btn, &dx, &dy, &wheel); ++n) {
+                int8_t rawDx = 0, rawDy = 0, wheel = 0;
+                for (unsigned n = 0; n < 64 && fydetabusb::mouseRingPop(native_usb_mouse_ring, &native_usb_mouse_head,
+                                                                        &native_usb_mouse_tail, &btn, &rawDx, &rawDy, &wheel); ++n) {
+                    int8_t dx = rawDx, dy = rawDy;
+                    fydetabusb::rotateMouseDelta(mouseRot, rawDx, rawDy, &dx, &dy);
                     const unsigned char report[4] = {
                         static_cast<unsigned char>(btn & 0x07u),
                         static_cast<unsigned char>(dx),
@@ -354,17 +385,25 @@ class FydetabMacHidInput : public IOHIDDevice {
         }
         if (role != kRolePrimary) return;
 
-        // Folio USB Boot Keyboard -> Report 1
-        if (&native_usb_kbd_seq && &native_usb_kbd) {
+        // Folio USB Boot Keyboard -> Report 1.
+        // Drain the lock-free SPSC ring in FIFO order so every key-down and key-up is delivered intact
+        // (native_usb_kbd_seq increments by 1 per report, NOT a +2 seqlock; gating on !(seq & 1) dropped all odd reports!).
+        if (&native_usb_kbd_ring && &native_usb_kbd_head && &native_usb_kbd_tail) {
+            uint8_t raw[8] = {};
+            for (unsigned n = 0; n < 64 && fydetabusb::kbdRingPop(native_usb_kbd_ring, &native_usb_kbd_head,
+                                                                  &native_usb_kbd_tail, raw); ++n) {
+                emitKeyboardReport(raw);
+            }
+            if (&native_usb_kbd_seq) lastKbdSeq = __atomic_load_n(&native_usb_kbd_seq, __ATOMIC_ACQUIRE);
+        } else if (&native_usb_kbd_seq && &native_usb_kbd) {
             const uint32_t seq = __atomic_load_n(&native_usb_kbd_seq, __ATOMIC_ACQUIRE);
-            if (!(seq & 1u) && seq != lastKbdSeq) {
-                unsigned char report[9] = {1};
-                for (unsigned i = 0; i < 8; ++i) report[1 + i] = native_usb_kbd[i];
+            if (seq != lastKbdSeq) {
+                uint8_t raw[8] = {};
+                for (unsigned i = 0; i < 8; ++i) raw[i] = native_usb_kbd[i];
                 __asm__ volatile("dmb ish" ::: "memory");
                 if (__atomic_load_n(&native_usb_kbd_seq, __ATOMIC_ACQUIRE) == seq) {
                     lastKbdSeq = seq;
-                    const IOReturn rc = sendBytes(report, sizeof(report));
-                    native_hid_input_observed(3, rc);
+                    emitKeyboardReport(raw);
                 }
             }
         }
@@ -469,6 +508,14 @@ public:
 
         unsigned flipY = 1;
         if (PE_parse_boot_argn("fydetab-touch-flipy", &flipY, sizeof(flipY))) invertPointerY = (flipY != 0);
+        // Fydetab Duo 1600x2560 portrait panel sits 90 deg CCW above the magnetic folio keyboard,
+        // so default mouseRot=90 aligns touchpad X/Y with the physical screen (override via fydetab-mouse-rot=0|90|180|270).
+        unsigned mrot = 90u;
+        if (PE_parse_boot_argn("fydetab-mouse-rot", &mrot, sizeof(mrot))) {
+            mouseRot = (mrot == 0u || mrot == 90u || mrot == 180u || mrot == 270u) ? static_cast<int>(mrot) : 90;
+        } else {
+            mouseRot = 90;
+        }
 
         if (role == kRoleTouchScreen) {
             if (&native_touch_set_sink) native_touch_set_sink(&FydetabMacHidInput::touchNotify, this);

@@ -30,6 +30,8 @@ extern "C" volatile uint64_t fydetab_mali_submits __attribute__((weak_import));
 extern "C" volatile uint32_t fydetab_mali_bo_live __attribute__((weak_import));
 extern "C" volatile uint64_t fydetab_mali_bo_bytes __attribute__((weak_import));
 extern "C" uint64_t fydetab_klog_flushed_bytes(void) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern "C" bool fydetab_vop_dpu_backend_init(void) __attribute__((weak_import));
 
 // Board probes & drivers linked into kernel.macho
 extern "C" {
@@ -284,12 +286,18 @@ static void fydetabHeartbeatThread(void *, wait_result_t) {
         const uint32_t boLive = (&fydetab_mali_bo_live) ? __atomic_load_n(&fydetab_mali_bo_live, __ATOMIC_RELAXED) : 0u;
         const uint64_t boMib = (&fydetab_mali_bo_bytes) ? (__atomic_load_n(&fydetab_mali_bo_bytes, __ATOMIC_RELAXED) >> 20) : 0ull;
         const uint64_t klogBytes = (&fydetab_klog_flushed_bytes) ? fydetab_klog_flushed_bytes() : 0ull;
-        printf("[fydetab +%llus] disp(val=%u/%u xfer=%u ret=%u) mali(sub=%llu bo=%u/%lluM) klog=%lluB\n",
+        const uint32_t vopFlips = (&native_legacy_direct) ? native_legacy_direct[0] : 0u;
+        const uint32_t vopSlots = (&native_legacy_direct) ? native_legacy_direct[1] : 0u;
+        const uint32_t vopFb = (&native_legacy_direct) ? native_legacy_direct[7] : 0u;
+        printf("[fydetab +%llus] disp(val=%u/%u xfer=%u ret=%u vop=%u/%u fb=%u) mali(sub=%llu bo=%u/%lluM) klog=%lluB\n",
                static_cast<unsigned long long>(secs),
                static_cast<unsigned>(native_legacy_swap_accepted_count),
                static_cast<unsigned>(native_legacy_swap_rejected_count),
                static_cast<unsigned>(xfers),
                static_cast<unsigned>(native_legacy_retirement_calls),
+               static_cast<unsigned>(vopFlips),
+               static_cast<unsigned>(vopSlots),
+               static_cast<unsigned>(vopFb),
                static_cast<unsigned long long>(subs),
                static_cast<unsigned>(boLive),
                static_cast<unsigned long long>(boMib),
@@ -368,6 +376,9 @@ void native_legacy_display_late_probe(void) {
     if (eth) fydetab_ethernet_probe();
 
     if (&fydetab_power_start) fydetab_power_start();
+    // Initialize RK3588 VOP2 IOMMU (4 MiB contiguous page tables) BEFORE Mali's 1280 MiB pool
+    // so VOP2 zero-copy direct scanout always secures unfragmented contiguous tables cleanly.
+    if (&fydetab_vop_dpu_backend_init) (void)fydetab_vop_dpu_backend_init();
     mali_start();
     if (&rk3588_dvfs_start) rk3588_dvfs_start();
     if (&fydetab_audio_start) fydetab_audio_start();

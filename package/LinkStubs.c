@@ -31,16 +31,12 @@ STUB int fydetab_wifi_get_mac(uint8_t mac[6]) { (void)mac; return -1; }
 STUB int fydetab_wifi_tx_active(void) { return 0; }
 STUB int fydetab_wifi_tx_mbuf(void *m) { (void)m; return -1; }
 
-/* Qualcomm DPU / Adreno / sheng weak_import hooks in NativeLegacyDisplay (inert on RK3588S).
+/* Qualcomm DPU / Adreno / sheng weak_import hooks in NativeLegacyDisplay (inert on RK3588S;
+ * native_ufs_dpu_state & native_ufs_dpu_map are provided by package/FydetabVopDirect/FydetabVopDirect.cpp).
  * IMPORTANT: Because arm64e static kernel builds require non-weak definitions here, `&native_adreno_*`
  * evaluates non-NULL in NativeLegacyDisplay::gpuWrote() / gpuWroteLayers(). Returning false would
  * cause an infinite 200 us fenceTimer spin on any direct-scanout path; returning true with retired==0
  * and submitted==0 reports immediate completion (zero pending GPU work). */
-STUB volatile uint32_t native_ufs_dpu_state;
-STUB uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
-    (void)slot; (void)pages; (void)count;
-    return 0;
-}
 STUB bool native_adreno_both_rings_fences(uint32_t *r0_sub, uint32_t *r0_hw, uint32_t *r1_sub, uint32_t *r1_hw) {
     if (r0_sub) *r0_sub = 0;
     if (r0_hw) *r0_hw = 0;

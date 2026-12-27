@@ -27,6 +27,9 @@ void evb10_vop_direct_flip(uint32_t iova, uint32_t stride);
 bool evb10_vop_direct_latched(void);
 void evb10_vop_direct_boot(uint32_t *iova, uint32_t *stride);
 void evb10_vop_direct_check(uint32_t iova);
+bool fydetab_vop_dpu_backend_init(void);
+void fydetab_vop_console_toggle(void);
+void fydetab_vop_panic_show_console(void);
 
 #ifdef __cplusplus
 }

@@ -36,6 +36,10 @@ extern "C" {
 volatile uint32_t native_usb_hid_reports = 0;
 volatile uint32_t native_usb_kbd_seq = 0;
 volatile uint8_t native_usb_kbd[8] = {};
+volatile uint32_t native_usb_kbd_head = 0;
+volatile uint32_t native_usb_kbd_tail = 0;
+volatile uint8_t native_usb_kbd_ring[fydetabusb::kKbdRingCap][8] = {};
+volatile uint32_t native_usb_kbd_drops = 0;
 volatile uint32_t native_usb_mouse_seq = 0;
 volatile uint8_t native_usb_mouse[4] = {};
 volatile int32_t native_usb_mouse_dx = 0;
@@ -57,6 +61,7 @@ using fydetabusb::MouseLayout;
 using fydetabusb::clamp8;
 using fydetabusb::decodeIf1Consumer;
 using fydetabusb::fieldValue;
+using fydetabusb::kbdRingPush;
 using fydetabusb::mouseRingPush;
 using fydetabusb::parseMouseLayout;
 
@@ -676,6 +681,9 @@ void publishReport(HidDev *d, const uint8_t *data) {
     }
     bumpSeq(&native_usb_mouse_seq);
   } else {
+    if (!kbdRingPush(native_usb_kbd_ring, &native_usb_kbd_head, &native_usb_kbd_tail, data)) {
+      __atomic_fetch_add(&native_usb_kbd_drops, 1u, __ATOMIC_RELAXED);
+    }
     for (unsigned i = 0; i < 8; ++i) native_usb_kbd[i] = data[i];
     echoKeyboardReport(data);
     bumpSeq(&native_usb_kbd_seq);

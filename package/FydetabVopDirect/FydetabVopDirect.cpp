@@ -9,13 +9,19 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
 #include <mach/vm_param.h>
+#if defined(FYDETAB_MACOS27)
+#include "NativeDpuBackend.h"
+#endif
 extern "C" void pmap_set_cache_attributes(unsigned int pn, unsigned int attributes);
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" unsigned int ml_phys_read_word(vm_offset_t paddr);
 extern "C" void flush_dcache64(unsigned long long addr, unsigned count, int phys);
 extern "C" bool mali_clean_caches(void);
+extern "C" int mali_fence_take(uint64_t *entries, unsigned cap);
+extern "C" int mali_fence_done(const uint64_t *entries, unsigned count);
 extern "C" uint64_t evb10_fb_base;
 extern "C" uint32_t evb10_fb_row;
 extern "C" int (*evb10_direct_pixel_hook)(uint64_t byteOffset, uint32_t *value);
@@ -301,6 +307,169 @@ extern "C" void fydetab_vop_console_toggle(void) {
 	vopWrite(kVopCfgDone, vopCommit);
 	__asm__ volatile("dsb sy" ::: "memory");
 }
+
+// Lockless panic-context console restore: flips VOP2 Esmart window back to the UEFI GOP
+// framebuffer (0xE6C20000) before panic text prints so panics are never hidden behind a
+// frozen direct-scanout IOSurface.
+extern "C" void fydetab_vop_panic_show_console(void) {
+	if (!vopDirectReady || !vopRegs || !vopWinMst || !vopWinVir) return;
+	uint32_t targetIova = 0, targetStride = 0;
+	evb10_vop_direct_boot(&targetIova, &targetStride);
+	if (!targetIova || !targetStride) return;
+	vopConsoleView = true;
+	vopWrite(vopWinMst, targetIova);
+	vopWrite(vopWinVir, targetStride / 4);
+	__asm__ volatile("dsb sy" ::: "memory");
+	vopWrite(kVopCfgDone, vopCommit);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+#if defined(FYDETAB_MACOS27)
+// Strong definitions consumed by NativeLegacyDisplay::startDirect() / directSlot().
+extern "C" volatile uint32_t native_ufs_dpu_state = 0;
+extern "C" uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
+	return evb10_vop_direct_map(slot, pages, count);
+}
+
+namespace {
+
+uint32_t vopPanelW = 0, vopPanelH = 0;
+bool vopFenceEnabled = true;
+bool vopFenceArmed = false;
+uint32_t vopFenceGen = 1;
+uint32_t vopFenceCount = 0;
+uint32_t vopFenceIova = 0;
+uint64_t vopFenceSerial = 0;
+uint64_t vopFenceEntries[16 * 3];
+
+bool vopDpuStart(void *, uint32_t width, uint32_t height, uint32_t) {
+	vopPanelW = width;
+	vopPanelH = height;
+	unsigned fence = 1;
+	PE_parse_boot_argn("rk3588-vop-fence", &fence, sizeof(fence));
+	vopFenceEnabled = (fence != 0);
+	return evb10_vop_direct_init();
+}
+
+void vopDpuStop(void *) {}
+
+bool vopDpuCanScanout(void *, const native_dpu::LayerDesc *layers, uint32_t count) {
+	if (!vopDirectReady || !layers || count != 1u) return false;
+	const auto &l = layers[0];
+	if (!l.active || !l.iova || (l.stride & 3u) != 0) return false;
+	if (l.format != native_dpu::kFmtBgra8 || l.ubwc.active || l.video.enabled()) return false;
+	if (l.geom.scaled() || l.geom.sx || l.geom.sy || l.geom.dx || l.geom.dy) return false;
+	if (vopPanelW && vopPanelH && (l.geom.sw != vopPanelW || l.geom.sh != vopPanelH)) return false;
+	return l.stride >= l.geom.sw * 4u;
+}
+
+bool vopDpuPresent(void *, const native_dpu::LayerDesc *layers, uint32_t count, bool, uint64_t *) {
+	if (!vopDpuCanScanout(nullptr, layers, count)) return false;
+	evb10_vop_direct_flip(layers[0].iova, layers[0].stride);
+	return true;
+}
+
+bool vopDpuPollLatched(void *, uint64_t *outConfirmAbs) {
+	const bool latched = evb10_vop_direct_latched();
+	if (latched && outConfirmAbs) *outConfirmAbs = mach_absolute_time();
+	return latched;
+}
+
+bool vopDpuQuerySurfaceFences(void *, const native_dpu::SurfaceKey *keys, uint32_t count,
+                              uint32_t *issued, uint32_t *retired, uint32_t *status) {
+	if (!vopFenceEnabled || !keys || !count) {
+		if (issued) *issued = vopFenceGen;
+		if (retired) *retired = vopFenceGen;
+		if (status) *status = native_dpu::kFenceReadyGlobal;
+		return true;
+	}
+	// If NativeLegacyDisplay moved to a different swap surface while a previous fence was pending,
+	// retake a fresh Mali queue snapshot so a newer swap never retires on an older snapshot.
+	if (vopFenceArmed && (keys[0].iova != vopFenceIova || keys[0].mappingSerial != vopFenceSerial)) {
+		vopFenceArmed = false;
+	}
+	if (!vopFenceArmed) {
+		const int n = mali_fence_take(vopFenceEntries, 16);
+		if (n == -1) {
+			if (status) *status = native_dpu::kFenceLockContended;
+			return false;
+		}
+		if (n == 0) {
+			if (issued) *issued = vopFenceGen;
+			if (retired) *retired = vopFenceGen;
+			if (status) *status = native_dpu::kFenceReadyGlobal;
+			return true;
+		}
+		vopFenceCount = (n < 0) ? ~0u : static_cast<uint32_t>(n);
+		vopFenceIova = keys[0].iova;
+		vopFenceSerial = keys[0].mappingSerial;
+		vopFenceArmed = true;
+		++vopFenceGen;
+		if (issued) *issued = vopFenceGen;
+		if (retired) *retired = vopFenceGen - 1u;
+		if (status) *status = native_dpu::kFenceReadyGlobal;
+		return true;
+	}
+	const int done = mali_fence_done(vopFenceEntries, vopFenceCount);
+	if (done == -1) {
+		if (status) *status = native_dpu::kFenceLockContended;
+		return false;
+	}
+	if (done == 1) {
+		vopFenceArmed = false;
+		if (issued) *issued = vopFenceGen;
+		if (retired) *retired = vopFenceGen;
+		if (status) *status = native_dpu::kFenceReadyGlobal;
+		return true;
+	}
+	if (issued) *issued = vopFenceGen;
+	if (retired) *retired = vopFenceGen - 1u;
+	if (status) *status = native_dpu::kFenceReadyGlobal;
+	return true;
+}
+
+static const NativeDpuBackendOps gFydetabVopDpuOps = {
+	native_dpu::kBackendAbiVersion,
+	offsetof(NativeDpuBackendOps, presentWithBackground),
+	0ULL,  // 1-layer linear BGRA direct scanout via VOP2 IOMMU
+	"rk3588-vop2-direct",
+	nullptr,
+	&vopDpuStart,
+	&vopDpuStop,
+	&vopDpuCanScanout,
+	&vopDpuPresent,
+	nullptr,
+	&vopDpuPollLatched,
+	&vopDpuQuerySurfaceFences,
+	nullptr,
+	nullptr,
+	nullptr,
+	nullptr,
+	nullptr,
+	nullptr,
+};
+
+} // namespace
+
+extern "C" bool fydetab_vop_dpu_backend_init(void) {
+	unsigned direct = 1;
+	PE_parse_boot_argn("rk3588-vop-direct", &direct, sizeof(direct));
+	if (!direct) {
+		printf("fydetab: vop-direct: disabled by boot-arg (rk3588-vop-direct=0)\n");
+		return false;
+	}
+	if (!evb10_vop_direct_init()) return false;
+	if (&native_dpu_register_backend && native_dpu_register_backend(&gFydetabVopDpuOps) == 0) {
+		__atomic_store_n(&native_ufs_dpu_state, 0x80000000u, __ATOMIC_RELEASE);
+		printf("fydetab: vop-direct: registered NativeDpuBackendOps (rk3588-vop2-direct, 8x32MiB slots)\n");
+		return true;
+	}
+	printf("fydetab: vop-direct: native_dpu_register_backend failed\n");
+	return false;
+}
+#else
+extern "C" bool fydetab_vop_dpu_backend_init(void) { return false; }
+#endif
 
 namespace {
 static int vopDirectPixel(uint64_t byteOffset, uint32_t *value) {

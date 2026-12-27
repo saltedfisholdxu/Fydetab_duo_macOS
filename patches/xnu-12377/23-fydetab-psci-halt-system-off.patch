@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
 index 9ba2b97..4c65aa3 100644
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -335,6 +335,134 @@ IOPlatformExpert::getPhysicalRangeAllocator(void)
+@@ -335,6 +335,135 @@ IOPlatformExpert::getPhysicalRangeAllocator(void)
  
  int (*PE_halt_restart)(unsigned int type) = NULL;
  
@@ -11,6 +11,7 @@ index 9ba2b97..4c65aa3 100644
 +
 +extern "C" void fydetab_klog_flush_now(void) __attribute__((weak_import));
 +extern "C" void fydetab_backlight_off(void) __attribute__((weak_import));
++extern "C" void fydetab_vop_panic_show_console(void) __attribute__((weak_import));
 +extern "C" int fydetab_rk806_raw_rw(int write, uint8_t reg, uint8_t *value) __attribute__((weak_import));
 +extern "C" void fydetab_pmic_pwrctrl1_high(void) __attribute__((weak_import));
 +extern "C" int rk3588_rk806_read(uint8_t reg, uint8_t *value) __attribute__((weak_import));
@@ -137,7 +138,7 @@ index 9ba2b97..4c65aa3 100644
  int
  IOPlatformExpert::haltRestart(unsigned int type)
  {
-@@ -363,6 +491,29 @@ IOPlatformExpert::haltRestart(unsigned int type)
+@@ -363,6 +492,29 @@ IOPlatformExpert::haltRestart(unsigned int type)
  	if (PE_halt_restart) {
  		return (*PE_halt_restart)(type);
  	} else {
@@ -167,11 +168,14 @@ index 9ba2b97..4c65aa3 100644
  		return -1;
  	}
  }
-@@ -1098,10 +1246,35 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
+@@ -1098,10 +1247,38 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
  			if (!panic_begin_called) {
  				panic_begin_called = TRUE;
  				IOCPURunPlatformPanicActions(type, details);
 +#if defined(__arm64__)
++				if (&fydetab_vop_panic_show_console) {
++					fydetab_vop_panic_show_console();
++				}
 +				if (&disableConsoleOutput) {
 +					disableConsoleOutput = 0;
 +				}

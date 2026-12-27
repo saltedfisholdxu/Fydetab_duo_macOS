@@ -92,7 +92,13 @@ build_cxx_bundle('fydetab-power', 'libFydetabPower.a', [pwr_dir / 'FydetabPower.
 
 # 3. FydetabVopDirect
 vop_dir = DEVICE / 'package/FydetabVopDirect'
-build_cxx_bundle('fydetab-vop-direct', 'libFydetabVopDirect.a', sorted(vop_dir.glob('*.cpp')), [vop_dir])
+build_cxx_bundle(
+    'fydetab-vop-direct',
+    'libFydetabVopDirect.a',
+    sorted(vop_dir.glob('*.cpp')),
+    [vop_dir, ROOT / 'drivers/GopFramebuffer'],
+    ['-DFYDETAB_MACOS27=1'],
+)
 
 # 4. FydetabAudio
 aud_dir = DEVICE / 'package/FydetabAudio'

@@ -957,13 +957,20 @@ uint64_t gBoContig[2];    // buffer objects of 2 MiB or more: [0] made of one 2 
 // be had even at 23 s, 64 MiB was). A client buffer of 2 MiB or more takes free granules of the pool, wherever they are: the CPU side maps them as one
 // range list, the GPU side as one 2 MiB block per granule. What the pool has no room for comes from the allocator as before.
 constexpr size_t kGranule = 0x200000;
-constexpr unsigned kPoolMax = 512;
+constexpr unsigned kPoolMax = 768;
 struct PoolGranule { IOBufferMemoryDescriptor *md; uint8_t *kva; uint64_t pa; uint8_t used; };
 struct BoPool { PoolGranule *g; unsigned granules, inUse, peak; } gBoPool;
 uint64_t gPoolHits, gPoolMisses;
 
 void boPoolInit() {
+#if defined(FYDETAB_MACOS27)
+  // macOS 27.3 WindowServer + SecurityAgent + loginwindow keep ~850-900 MiB of live GPU BOs and
+  // allocate a 32 MiB transient render target every frame; with 6.5 GiB RAM available, 1280 MiB
+  // (640 x 2 MiB granules) eliminates pool misses and per-page pmap_set_cache_attributes stalls.
+  unsigned mib = 1280;
+#else
   unsigned mib = 512;
+#endif
   PE_parse_boot_argn("mali-pool", &mib, sizeof mib);
   unsigned want = mib / 2;
   if (want > kPoolMax) want = kPoolMax;
@@ -2574,7 +2581,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       boCreated++;
       if (bo->size >= (4ull << 20)) {   // what a client's memory is made of: the big ones, by process and handle (the first few dozen)
         static unsigned big;
-        if (big++ < 160) printf("mali: %s makes buffer %u of %llu KiB (%llu MiB alive now)\n", ownerName, h + 1, (unsigned long long)(bo->size >> 10), (unsigned long long)(boLiveBytes >> 20));
+        if (big++ < 32) printf("mali: %s makes buffer %u of %llu KiB (%llu MiB alive now)\n", ownerName, h + 1, (unsigned long long)(bo->size >> 10), (unsigned long long)(boLiveBytes >> 20));
       }
       boLiveBytes += bo->size;
       if (boLiveBytes > boPeakBytes) boPeakBytes = boLiveBytes;

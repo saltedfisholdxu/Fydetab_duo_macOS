@@ -125,8 +125,25 @@ if "fydetab_klog_record(str, size)" not in klog_patch or "fydetab_klog_record(&c
 usb_src = (dev / "package/FydetabUsb/NativeUsb.cpp").read_text()
 if re.search(r"\b(bzero|memset)\s*\(", usb_src):
     sys.exit("FAIL: package/FydetabUsb/NativeUsb.cpp must not call bzero/memset on DMA pools (use zeroDma to avoid dc zva)")
+if "kbdRingPush(" not in usb_src or "native_usb_kbd_ring" not in usb_src:
+    sys.exit("FAIL: NativeUsb.cpp must push keyboard reports into lock-free native_usb_kbd_ring")
+hid_src = (dev / "package/FydetabHid/FydetabMacHidInput.cpp").read_text()
+if "!(seq & 1u) && seq != lastKbdSeq" in hid_src:
+    sys.exit("FAIL: FydetabMacHidInput.cpp must NOT gate native_usb_kbd_seq on !(seq & 1u) (drops odd key-downs!)")
+if "kbdRingPop(" not in hid_src or "rotateMouseDelta(" not in hid_src or "unsigned mrot = 90u;" not in hid_src:
+    sys.exit("FAIL: FydetabMacHidInput.cpp must drain kbdRingPop and default touchpad rotation to 90 deg")
+mali_src = (dev / "package/Mali/Mali.cpp").read_text()
+if "unsigned mib = 1280;" not in mali_src or "kPoolMax = 768" not in mali_src:
+    sys.exit("FAIL: Mali.cpp must default FYDETAB_MACOS27 BO pool to 1280 MiB (kPoolMax=768)")
+vop_src = (dev / "package/FydetabVopDirect/FydetabVopDirect.cpp").read_text()
+if "fydetab_vop_dpu_backend_init" not in vop_src or "fydetab_vop_panic_show_console" not in vop_src:
+    sys.exit("FAIL: FydetabVopDirect.cpp must provide fydetab_vop_dpu_backend_init and fydetab_vop_panic_show_console")
+if "fydetab_vop_panic_show_console" not in halt_patch:
+    sys.exit("FAIL: 23-fydetab-psci-halt-system-off.patch must restore VOP2 console on kPEPanicBegin")
+if "kIOMapWriteCombineCache" not in disp_py or "unsigned v=0;PE_parse_boot_argn(kArg,&v,sizeof v);" not in disp_py:
+    sys.exit("FAIL: build-fydetab-display.py must map bootMapping Write-Combine and default legacy-relbuf-info=0")
 
-print(f"PASS: eMMC disabled, no ADT interrupts, ASCII/CTRR/wdt/panic-halt/UCT/AKS/SDMMC/WCOMB/vcputc/klog/USB invariants OK, default kernel_args={len(cmdline)}/880 bytes")
+print(f"PASS: eMMC disabled, no ADT interrupts, ASCII/CTRR/wdt/panic-halt/UCT/AKS/SDMMC/WCOMB/vcputc/klog/USB/HID/VOP2/Mali invariants OK, default kernel_args={len(cmdline)}/880 bytes")
 
 # Verify fydeos-lan-flash-macos.sh dualboot merge helper (ordering after xnu-gui-log, [ui] upsert, idempotency, hotkeys 1-9)
 flasher_src = (dev / "scripts/fydeos-lan-flash-macos.sh").read_text(encoding="utf-8")
@@ -316,4 +333,8 @@ EOF
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/LinkStubs.c" "$TMP/test-link-stubs.c" -o "$TMP/test-link-stubs"
 "$TMP/test-link-stubs"
 
-echo "ALL 7 HOST TEST SUITES & GUARDRAILS PASSED!"
+echo "== [8/8] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
+c++ -std=c++17 -O2 -Wall -Wextra -Werror "$DEVICE/package/FydetabUsb/tests/test-usb-hid-host.cpp" -o "$TMP/test-usb-hid"
+"$TMP/test-usb-hid"
+
+echo "ALL 8 HOST TEST SUITES & GUARDRAILS PASSED!"

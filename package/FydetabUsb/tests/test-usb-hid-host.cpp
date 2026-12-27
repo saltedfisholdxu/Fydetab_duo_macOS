@@ -99,6 +99,55 @@ int main() {
   assert(popped == kMouseRingCap);
   assert(lastTwo[0] == 1 && lastTwo[1] == 0);
 
-  std::printf("PASS: test-usb-hid-host (247B descriptor, 24-bit Consumer bitmap, 64-slot SPSC ring)\n");
+  // 4. Verify 90-deg touchpad rotation (portrait 1600x2560 panel mounted 90 deg CCW above folio keyboard).
+  int8_t rx = 0, ry = 0;
+  // Physical right on touchpad (+10, 0) -> panel +Y (0, +10)
+  rotateMouseDelta(90, 10, 0, &rx, &ry);
+  assert(rx == 0 && ry == 10);
+  // Physical down on touchpad (0, +10) -> panel -X (-10, 0)
+  rotateMouseDelta(90, 0, 10, &rx, &ry);
+  assert(rx == -10 && ry == 0);
+  // Physical up on touchpad (0, -128) -> saturated +127 without int8 overflow
+  rotateMouseDelta(90, 0, -128, &rx, &ry);
+  assert(rx == 127 && ry == 0);
+  // 0, 180, 270 modes
+  rotateMouseDelta(0, 5, -7, &rx, &ry);
+  assert(rx == 5 && ry == -7);
+  rotateMouseDelta(180, 5, -7, &rx, &ry);
+  assert(rx == -5 && ry == 7);
+  rotateMouseDelta(270, 10, 3, &rx, &ry);
+  assert(rx == 3 && ry == -10);
+
+  // 5. Verify 64-slot SPSC keyboard ring preserves every press & release (regression test for odd-seq parity drop).
+  volatile uint8_t kbdRing[kKbdRingCap][8] = {};
+  volatile uint32_t kHead = 0, kTail = 0;
+  const uint8_t kUp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint8_t ch = 0; ch < 12; ++ch) {
+    const uint8_t kDown[8] = {0, 0, static_cast<uint8_t>(0x1e + ch), 0, 0, 0, 0, 0};
+    assert(kbdRingPush(kbdRing, &kHead, &kTail, kDown));
+    assert(kbdRingPush(kbdRing, &kHead, &kTail, kUp));
+  }
+  uint8_t out[8] = {};
+  for (uint8_t ch = 0; ch < 12; ++ch) {
+    assert(kbdRingPop(kbdRing, &kHead, &kTail, out));
+    assert(out[2] == static_cast<uint8_t>(0x1e + ch));
+    assert(kbdRingPop(kbdRing, &kHead, &kTail, out));
+    assert(isKbdAllReleased(out));
+  }
+  assert(!kbdRingPop(kbdRing, &kHead, &kTail, out));
+
+  // Saturation test: reserve last 2 slots strictly for key-up releases so keys never stick down.
+  const uint8_t kA[8] = {0, 0, 0x04, 0, 0, 0, 0, 0};
+  for (uint32_t i = 0; i < kKbdRingCap - 2; ++i) {
+    assert(kbdRingPush(kbdRing, &kHead, &kTail, kA));
+  }
+  assert(!kbdRingPush(kbdRing, &kHead, &kTail, kA));
+  assert(kbdRingPush(kbdRing, &kHead, &kTail, kUp));
+  assert(kbdRingPush(kbdRing, &kHead, &kTail, kUp));
+  uint32_t kPopped = 0;
+  while (kbdRingPop(kbdRing, &kHead, &kTail, out)) ++kPopped;
+  assert(kPopped == kKbdRingCap && isKbdAllReleased(out));
+
+  std::printf("PASS: test-usb-hid-host (247B descriptor, 24-bit Consumer, 90-deg touchpad, 64-slot mouse & kbd rings)\n");
   return 0;
 }

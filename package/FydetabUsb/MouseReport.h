@@ -201,4 +201,63 @@ inline bool mouseRingPop(volatile uint32_t *ring, volatile uint32_t *headPtr, vo
   return true;
 }
 
+// Rotate relative pointer/touchpad deltas into the active display coordinate system.
+// Fydetab Duo mounts its 1600x2560 portrait panel 90 deg CCW when docked on the magnetic folio
+// keyboard (panel +X = physical UP, panel +Y = physical RIGHT), so rot=90 maps (dx, dy) -> (-dy, +dx).
+inline void rotateMouseDelta(int rot, int8_t rawDx, int8_t rawDy, int8_t *outDx, int8_t *outDy) {
+  auto neg8 = [](int8_t v) -> int8_t {
+    const int r = -static_cast<int>(v);
+    return static_cast<int8_t>(r > 127 ? 127 : (r < -127 ? -127 : r));
+  };
+  int8_t dx = rawDx, dy = rawDy;
+  if (rot == 90) {
+    dx = neg8(rawDy);
+    dy = rawDx;
+  } else if (rot == 270) {
+    dx = rawDy;
+    dy = neg8(rawDx);
+  } else if (rot == 180) {
+    dx = neg8(rawDx);
+    dy = neg8(rawDy);
+  }
+  *outDx = dx;
+  *outDy = dy;
+}
+
+// Lock-free SPSC boot-keyboard report ring buffer (64 slots x 8 bytes).
+// Preserves every key press and key release in exact FIFO order without sequence-parity drops
+// or overwrite coalescing during heavy compositor stalls.
+constexpr uint32_t kKbdRingCap = 64;
+constexpr uint32_t kKbdRingMask = kKbdRingCap - 1;
+
+inline bool isKbdAllReleased(const uint8_t report[8]) {
+  return report[0] == 0 && report[2] == 0 && report[3] == 0 && report[4] == 0 &&
+         report[5] == 0 && report[6] == 0 && report[7] == 0;
+}
+
+inline bool kbdRingPush(volatile uint8_t (*ring)[8], volatile uint32_t *headPtr, volatile uint32_t *tailPtr,
+                        const uint8_t report[8]) {
+  const uint32_t head = __atomic_load_n(headPtr, __ATOMIC_RELAXED);
+  const uint32_t tail = __atomic_load_n(tailPtr, __ATOMIC_ACQUIRE);
+  const uint32_t used = head - tail;
+  // Reserve the last 2 slots strictly for key-up release reports so a key never sticks down.
+  const uint32_t limit = isKbdAllReleased(report) ? kKbdRingCap : (kKbdRingCap - 2);
+  if (used >= limit) return false;
+  volatile uint8_t *slot = ring[head & kKbdRingMask];
+  for (unsigned i = 0; i < 8; ++i) slot[i] = report[i];
+  __atomic_store_n(headPtr, head + 1, __ATOMIC_RELEASE);
+  return true;
+}
+
+inline bool kbdRingPop(volatile uint8_t (*ring)[8], volatile uint32_t *headPtr, volatile uint32_t *tailPtr,
+                       uint8_t out[8]) {
+  const uint32_t tail = __atomic_load_n(tailPtr, __ATOMIC_RELAXED);
+  const uint32_t head = __atomic_load_n(headPtr, __ATOMIC_ACQUIRE);
+  if (tail == head) return false;
+  volatile uint8_t *slot = ring[tail & kKbdRingMask];
+  for (unsigned i = 0; i < 8; ++i) out[i] = slot[i];
+  __atomic_store_n(tailPtr, tail + 1, __ATOMIC_RELEASE);
+  return true;
+}
+
 }  // namespace fydetabusb
