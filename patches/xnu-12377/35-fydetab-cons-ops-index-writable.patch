@@ -1,0 +1,50 @@
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -131,11 +131,12 @@
+ 
+ SECURITY_READ_ONLY_EARLY(uint32_t) nconsops = (sizeof cons_ops / sizeof cons_ops[0]);
+ 
+-#if __x86_64__
++/*
++ * NativeLegacyDisplay::handOffConsole() invokes PE_initialize_console(kPEDisableScreen) ->
++ * switch_to_serial_console() after __DATA_CONST lockdown when serial=3 is enabled.
++ * Keep cons_ops_index in writable __DATA (as on x86_64) instead of SECURITY_READ_ONLY_LATE.
++ */
+ uint32_t cons_ops_index = VC_CONS_OPS;
+-#else
+-SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+-#endif
+ 
+ /* vc-text=1 (pe_init.c): also write each console character to the other console. */
+ extern bool console_mirror;
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -106,7 +106,9 @@
+ switch_to_video_console(void)
+ {
+ 	int old_cons_ops = cons_ops_index;
+-	cons_ops_index = VC_CONS_OPS;
++	if (cons_ops_index != VC_CONS_OPS) {
++		cons_ops_index = VC_CONS_OPS;
++	}
+ 	return old_cons_ops;
+ }
+ 
+@@ -116,7 +118,7 @@
+ 	extern bool serial_console_enabled;
+ 	int old_cons_ops = cons_ops_index;
+ 
+-	if (serial_console_enabled) {
++	if (serial_console_enabled && cons_ops_index != SERIAL_CONS_OPS) {
+ 		cons_ops_index = SERIAL_CONS_OPS;
+ 	}
+ 
+@@ -136,7 +138,7 @@
+ 	if ((ops >= nconsops) && !squawked) {
+ 		squawked = TRUE;
+ 		printf("switch_to_old_console: unknown ops %d\n", ops);
+-	} else {
++	} else if (cons_ops_index != ops) {
+ 		cons_ops_index = ops;
+ 	}
+ }

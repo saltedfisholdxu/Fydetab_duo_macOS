@@ -28,3 +28,4 @@
 32-rk3588-wcomb-lower-dram.patch
 33-fydetab-vcputc-panic-lockless.patch
 34-fydetab-mali-gpu-bundle.patch
+35-fydetab-cons-ops-index-writable.patch

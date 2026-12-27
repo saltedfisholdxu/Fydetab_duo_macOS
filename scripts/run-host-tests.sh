@@ -97,7 +97,7 @@ esp_src = (dev / "scripts/pack-fydetab-macos-esp.sh").read_text()
 if '"cpumask", "1"' in esp_src or '"cpumask", "16"' not in esp_src:
     sys.exit("FAIL: pack-fydetab-macos-esp.sh safe-1cpu must use cpumask=16 (boot CPU cpu4 bit 4)")
 series_lines = [l.strip() for l in (dev / "patches/xnu-12377/series").read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
-for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch"):
+for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch", "35-fydetab-cons-ops-index-writable.patch"):
     if req_patch not in series_lines:
         sys.exit(f"FAIL: {req_patch} missing from patches/xnu-12377/series")
 wcomb_patch = (dev / "patches/xnu-12377/32-rk3588-wcomb-lower-dram.patch").read_text()
@@ -114,6 +114,9 @@ if "kernel_debugger_entry_count > 0" not in vc_patch or "gc_enabled || lockless"
     sys.exit("FAIL: 33-fydetab-vcputc-panic-lockless.patch must bypass gc_enabled during panic and honor fydetab-vc-keep in gc_pause")
 if "disableConsoleOutput = 0" not in halt_patch:
     sys.exit("FAIL: 23-fydetab-psci-halt-system-off.patch must clear disableConsoleOutput on kPEPanicBegin")
+cons_patch = (dev / "patches/xnu-12377/35-fydetab-cons-ops-index-writable.patch").read_text()
+if "-SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index" not in cons_patch or "cons_ops_index != SERIAL_CONS_OPS" not in cons_patch:
+    sys.exit("FAIL: 35-fydetab-cons-ops-index-writable.patch must move cons_ops_index out of SECURITY_READ_ONLY_LATE")
 if '"macos-live-log"' not in esp_src or '"fydetab-vc-keep"' not in esp_src:
     sys.exit("FAIL: pack-fydetab-macos-esp.sh missing macos-live-log (fydetab-vc-keep=1) boot entry")
 klog_patch = (dev / "patches/xnu-12377/29-fydetab-sdmmc-klog.patch").read_text()
