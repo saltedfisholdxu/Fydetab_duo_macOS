@@ -3,8 +3,12 @@
 // on Fyde Innovations Fydetab Duo (RK3588S).
 //
 // Publishes IOBuiltin=true + valid IOMACAddress on boot so IOTimeSyncClockManager derives
-// its TimeSync clock ID and never stalls WindowServer/QuartzCore startup. Exposes weak
-// TX/MAC/link hooks ready for future AP6275P Wi-Fi integration.
+// its TimeSync clock ID and never stalls WindowServer/QuartzCore startup. AP6275P
+// attaches asynchronously to that very same interface. Carrier follows association.
+#include "../FydetabWifi/FydetabWifiControl.h"
+#include <IOKit/IOKitKeysPrivate.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/task.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOWorkLoop.h>
@@ -31,15 +35,12 @@ extern "C" {
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
 
-int fydetab_wifi_tx_active(void) __attribute__((weak_import));
-int fydetab_wifi_tx_mbuf(struct __mbuf *m) __attribute__((weak_import));
-int fydetab_wifi_get_mac(uint8_t mac_out[6]) __attribute__((weak_import));
+void fydetab_wifi_start(void);
 }
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void fydetab_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_FydetabEthernet.cpp");
 
-static volatile bool gRadio = false;
 
 class FydetabWifiInterface : public IOEthernetInterface {
     OSDeclareDefaultStructors(FydetabWifiInterface)
@@ -64,7 +65,7 @@ private:
     IONetworkInterface *fIface = nullptr;
     bool fEnabled = false;
     bool fLinkUp = false;
-    UInt64 fSpeedBps = 0;
+    uint32_t fAssocGen = 0;
     const IONetworkMedium *fMedium = nullptr;
 public:
     IONetworkInterface *createInterface() override;
@@ -84,8 +85,9 @@ public:
     IOReturn setPromiscuousMode(bool active) override;
 
     void deliverRxMbuf(__mbuf *m, UInt32 len);
-    void flushRx();
-    void updateLink(bool up, UInt64 speedBps);
+    IOReturn setProperties(OSObject *properties) override;
+    void updateLink(bool up);
+    void refreshLink();
     void updateMacProperty(const uint8_t mac[6]);
     IONetworkInterface *iface() const { return fIface; }
 };
@@ -94,9 +96,14 @@ OSDefineMetaClassAndStructors(FydetabEthernetController, IOEthernetController)
 
 namespace {
 FydetabEthernetController *gEthCtrl = nullptr;
-uint8_t gEthMac[6] = { 0x02, 0xfd, 0x35, 0x88, 0x00, 0x01 };
+// Initial, locally administered address for early TimeSync enumeration.
+uint64_t gEthMac = 0x01008835fd02ULL;
 volatile uint32_t gEthRxEnqueued = 0;
-volatile uint32_t gEthRxDropped = 0;
+volatile uint32_t gEthRxDropped = 0; // link or interface down
+volatile uint32_t gEthRxInvalid = 0;
+volatile uint32_t gEthRxNoBuf = 0;
+volatile uint32_t gEthTxAccepted = 0;
+volatile uint32_t gEthTxRefused = 0;
 }  // namespace
 
 bool FydetabEthernetController::createWorkLoop() {
@@ -119,16 +126,17 @@ bool FydetabEthernetController::start(IOService *provider) {
         IOLog("FydetabEthernet: IOEthernetController::start failed\n");
         return false;
     }
-    uint8_t wifiMac[6];
-    if (&fydetab_wifi_get_mac && fydetab_wifi_get_mac(wifiMac) == 0) {
-        memcpy(gEthMac, wifiMac, sizeof(gEthMac));
-    }
+    const uint64_t initial = __atomic_load_n(&gEthMac, __ATOMIC_ACQUIRE);
+    setProperty(FY_WIFI_STATE, static_cast<unsigned long long>(NW_STA_OFF), 32);
+    setProperty(FY_WIFI_RESULT, static_cast<unsigned long long>(NW_RES_OK), 32);
+    setProperty(FY_WIFI_COUNT, static_cast<unsigned long long>(0), 32);
+    setProperty(FY_WIFI_ASSOC_GEN, static_cast<unsigned long long>(0), 32);
     setProperty("IOBuiltin", kOSBooleanTrue);
     setProperty("IOPrimaryInterface", kOSBooleanTrue);
-    updateMacProperty(gEthMac);
+    updateMacProperty(reinterpret_cast<const uint8_t *>(&initial));
 
     if (OSDictionary *media = OSDictionary::withCapacity(1)) {
-        IONetworkMedium *any = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto), 1000ULL * 1000 * 1000);
+        IONetworkMedium *any = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto), 0ULL);
         if (any && IONetworkMedium::addMedium(media, any) && publishMediumDictionary(media)) {
             fMedium = IONetworkMedium::getMediumWithType(getMediumDictionary(), any->getType());
         }
@@ -148,8 +156,8 @@ bool FydetabEthernetController::start(IOService *provider) {
     fIface->registerService();
     registerService();
     gEthCtrl = this;
-    IOLog("FydetabEthernet: attached en0 %p (MAC %02x:%02x:%02x:%02x:%02x:%02x, IOBuiltin=true)\n",
-          fIface, gEthMac[0], gEthMac[1], gEthMac[2], gEthMac[3], gEthMac[4], gEthMac[5]);
+    refreshLink();
+    IOLog("FydetabEthernet: attached en0 IOBuiltin, awaiting AP6275P\n");
     return true;
 }
 
@@ -162,15 +170,19 @@ void FydetabEthernetController::free() {
 
 UInt32 FydetabEthernetController::outputPacket(__mbuf *m, void *param) {
     (void)param;
-    if (!m) return 0;
-    if (&fydetab_wifi_tx_active && &fydetab_wifi_tx_mbuf && fydetab_wifi_tx_active()) {
-        int rc = fydetab_wifi_tx_mbuf(m);
-        if (rc == 0) return 0;
-        freePacket(m, 0);
-        return static_cast<UInt32>(rc < 0 ? -rc : ENOBUFS);
+    if (!m) return EINVAL;
+    UInt32 error = ENETDOWN;
+    if (__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) && __atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE)) {
+        // The mbuf may be chained. nw_wifi_tx copies before returning and never owns it.
+        uint8_t frame[1600];
+        const size_t len = mbuf_pkthdr_len(m);
+        if (len < 14 || len > sizeof(frame)) error = EMSGSIZE;
+        else if (mbuf_copydata(m, 0, len, frame)) error = EINVAL;
+        else error = nw_wifi_tx(frame, len) ? ENOBUFS : 0;
     }
+    __atomic_fetch_add(error ? &gEthTxRefused : &gEthTxAccepted, 1u, __ATOMIC_RELAXED);
     freePacket(m, 0);
-    return ENOBUFS;
+    return error;
 }
 
 const OSString *FydetabEthernetController::newVendorString() const {
@@ -178,27 +190,29 @@ const OSString *FydetabEthernetController::newVendorString() const {
 }
 
 const OSString *FydetabEthernetController::newModelString() const {
-    return OSString::withCString("Fydetab Duo Network Controller");
+    return OSString::withCString("Fydetab Duo AP6275P");
 }
 
 IOReturn FydetabEthernetController::enable(IONetworkInterface *netif) {
     (void)netif;
-    fEnabled = true;
-    if (!gRadio) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, fMedium, 1000000000ULL, nullptr);
-    else updateLink(fLinkUp, fSpeedBps);
+    __atomic_store_n(&fEnabled, true, __ATOMIC_RELEASE);
+    IOLog("FydetabEthernet: BSD interface enabled\n");
+    refreshLink();
     return kIOReturnSuccess;
 }
 
 IOReturn FydetabEthernetController::disable(IONetworkInterface *netif) {
     (void)netif;
-    fEnabled = false;
+    __atomic_store_n(&fEnabled, false, __ATOMIC_RELEASE);
+    IOLog("FydetabEthernet: BSD interface disabled\n");
     setLinkStatus(kIONetworkLinkValid, nullptr, 0, nullptr);
     return kIOReturnSuccess;
 }
 
 IOReturn FydetabEthernetController::getHardwareAddress(IOEthernetAddress *addrP) {
     if (!addrP) return kIOReturnBadArgument;
-    memcpy(addrP->bytes, gEthMac, sizeof(gEthMac));
+    const uint64_t address = __atomic_load_n(&gEthMac, __ATOMIC_ACQUIRE);
+    memcpy(addrP->bytes, &address, sizeof(addrP->bytes));
     return kIOReturnSuccess;
 }
 
@@ -208,25 +222,144 @@ IOReturn FydetabEthernetController::setPromiscuousMode(bool) { return kIOReturnS
 
 void FydetabEthernetController::deliverRxMbuf(__mbuf *m, UInt32 len) {
     if (!m) return;
-    if (!fEnabled || !fIface) {
+    if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fIface || !fIface->getIfnet() ||
+        !__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE)) {
         mbuf_freem(m);
         __atomic_fetch_add(&gEthRxDropped, 1u, __ATOMIC_RELAXED);
         return;
     }
-    (void)fIface->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket);
+    // Push directly. The firmware can go idle after a single DHCP or ARP reply.
+    (void)fIface->inputPacket(m, len, 0);
     __atomic_fetch_add(&gEthRxEnqueued, 1u, __ATOMIC_RELAXED);
 }
 
-void FydetabEthernetController::flushRx() {
-    if (fEnabled && fIface) (void)fIface->flushInputQueue();
+void FydetabEthernetController::refreshLink() {
+    // The carrier event can be needed to make configd bring up the BSD
+    // interface in the first place. TX and RX still require enable().
+    const bool up = __atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE);
+    setLinkStatus(up ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid,
+                  up ? fMedium : nullptr, 0, nullptr);
 }
 
-void FydetabEthernetController::updateLink(bool up, UInt64 speedBps) {
-    fLinkUp = up;
-    fSpeedBps = speedBps;
-    if (!fEnabled) return;
-    UInt32 flags = up ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid;
-    setLinkStatus(flags, fMedium, up ? (speedBps ? speedBps : 150000000ULL) : 0ULL, nullptr);
+void FydetabEthernetController::updateLink(bool up) {
+    if (__atomic_exchange_n(&fLinkUp, up, __ATOMIC_ACQ_REL) == up) return;
+    if (up) setProperty(FY_WIFI_ASSOC_GEN, static_cast<unsigned long long>(++fAssocGen), 32);
+    refreshLink();
+    IOLog("FydetabEthernet: AP6275P carrier %s enabled=%u\n", up ? "up" : "down",
+          static_cast<unsigned>(__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE)));
+}
+
+IOReturn FydetabEthernetController::setProperties(OSObject *properties) {
+    OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+    if (!dict || dict->getCount() != 1) return kIOReturnBadArgument;
+    task_t task = current_task();
+    const bool root = IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    if (!root && !FydetabWifiCanControl(root,
+            IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeConsoleUser) == kIOReturnSuccess,
+            IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeConsoleSession) == kIOReturnSuccess))
+        return kIOReturnNotPrivileged;
+
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabDesktopStatus"))) {
+        if (n->numberOfBits() != 32 || n->unsigned64BitValue() > 0xffffu) return kIOReturnBadArgument;
+        static unsigned reports;
+        unsigned seen = __atomic_load_n(&reports, __ATOMIC_RELAXED);
+        while (seen < 16) {
+            if (__atomic_compare_exchange_n(&reports, &seen, seen + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                printf("fydetab: desktop state=%#x\n", n->unsigned32BitValue());
+                break;
+            }
+        }
+        return kIOReturnSuccess;
+    }
+    if (OSNumber *m = OSDynamicCast(OSNumber, dict->getObject("FydetabMenuDiag"))) {
+        if ((m->numberOfBits() != 32 && m->numberOfBits() != 64) ||
+            m->unsigned64BitValue() > 0x00ffffffffffffffULL) return kIOReturnBadArgument;
+        static unsigned diagReports;
+        unsigned seen = __atomic_load_n(&diagReports, __ATOMIC_RELAXED);
+        while (seen < 16) {
+            if (__atomic_compare_exchange_n(&diagReports, &seen, seen + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                const uint64_t v = m->unsigned64BitValue();
+                printf("fydetab: menu-diag k1=%u en=%u bs=%u k2=%u fb=%u fbk=%u ex=%u\n",
+                       static_cast<unsigned>(v & 0xffu),
+                       static_cast<unsigned>((v >> 8) & 0xffu),
+                       static_cast<unsigned>((v >> 16) & 0xffu),
+                       static_cast<unsigned>((v >> 32) & 0xffu),
+                       static_cast<unsigned>((v >> 24) & 0xffu),
+                       static_cast<unsigned>((v >> 40) & 0xffu),
+                       static_cast<unsigned>((v >> 48) & 0xffu));
+                break;
+            }
+        }
+        return kIOReturnSuccess;
+    }
+
+    // A separate bounded budget keeps display probes out of the 16 power/menu transitions.
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabConsoleStage"))) {
+        if (n->numberOfBits() != 32 || n->unsigned64BitValue() >= 15) return kIOReturnBadArgument;
+        static unsigned reported;
+        const unsigned stage = n->unsigned32BitValue();
+        const unsigned bit = 1u << stage;
+        if (!(__atomic_fetch_or(&reported, bit, __ATOMIC_RELAXED) & bit))
+            printf("fydetab: console-stage=%u\n", stage);
+        return kIOReturnSuccess;
+    }
+    // Only fixed flags for the three system widgets. Never accept text,
+    // extension identifiers, or consume a menu/terminal event slot.
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabWidgetTrace"))) {
+        if (n->numberOfBits() != 32 || n->unsigned64BitValue() > 0xffffffu) return kIOReturnBadArgument;
+        static unsigned reports;
+        unsigned seen = __atomic_load_n(&reports, __ATOMIC_RELAXED);
+        while (seen < 4) {
+            if (__atomic_compare_exchange_n(&reports, &seen, seen + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                printf("fydetab: widget-trace=%#x\n", n->unsigned32BitValue());
+                break;
+            }
+        }
+        return kIOReturnSuccess;
+    }
+    // Independent 15-bit metadata probe. No paths, contents or user identifiers.
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabWidgetState"))) {
+        if (n->numberOfBits() != 32 || n->unsigned64BitValue() > 0x7fffu) return kIOReturnBadArgument;
+        static unsigned reports;
+        unsigned seen = __atomic_load_n(&reports, __ATOMIC_RELAXED);
+        while (seen < 4) {
+            if (__atomic_compare_exchange_n(&reports, &seen, seen + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                printf("fydetab: widget-state=%#x\n", n->unsigned32BitValue());
+                break;
+            }
+        }
+        return kIOReturnSuccess;
+    }
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabMenuTrace"))) {
+        if (n->numberOfBits() != 32 || n->unsigned64BitValue() > 0x7fffffffu) return kIOReturnBadArgument;
+        static unsigned traces;
+        unsigned seen = __atomic_load_n(&traces, __ATOMIC_RELAXED);
+        while (seen < 16) {
+            if (__atomic_compare_exchange_n(&traces, &seen, seen + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                printf("fydetab: menu-trace=%#x\n", n->unsigned32BitValue());
+                break;
+            }
+        }
+        return kIOReturnSuccess;
+    }
+
+    // Never call setProperty() on a request or hand it to the base class.
+    OSData *data = OSDynamicCast(OSData, dict->getObject(FY_WIFI_COMMAND));
+    if (!data || data->getLength() != sizeof(FydetabWifiRequest)) return kIOReturnBadArgument;
+    auto *r = static_cast<const FydetabWifiRequest *>(data->getBytesNoCopy());
+    if (!FydetabWifiValid(r)) return kIOReturnBadArgument;
+    nw_wifi_status st = {};
+    nw_wifi_status_get(&st);
+    if (st.state == NW_STA_OFF) return kIOReturnNotReady;
+    if (st.state == NW_STA_SCANNING) return kIOReturnBusy;
+    if (r->op == FY_WIFI_DISCONNECT) {
+        nw_wifi_disconnect();
+        return kIOReturnSuccess;
+    }
+    if (r->op == FY_WIFI_SCAN) return nw_wifi_scan(nullptr, 0) ? kIOReturnBusy : kIOReturnSuccess;
+    const int rc = nw_wifi_connect(r->ssid, r->ssidLength, nullptr,
+        reinterpret_cast<const char *>(r->pass), r->passLength);
+    return rc ? kIOReturnBusy : kIOReturnSuccess;
 }
 
 void FydetabEthernetController::updateMacProperty(const uint8_t mac[6]) {
@@ -238,29 +371,90 @@ void FydetabEthernetController::updateMacProperty(const uint8_t mac[6]) {
 
 extern "C" void fydetab_eth_rx_frame(const uint8_t *eth, size_t len) {
     FydetabEthernetController *ctrl = gEthCtrl;
-    if (!ctrl || !eth || len < 14u || len > 2048u) return;
+    if (!ctrl || !eth || len < 14u || len > 2048u) {
+        __atomic_fetch_add(&gEthRxInvalid, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    // IONetworkInterface removes the 14 byte Ethernet header itself.
+    // Align the following IP header without extending the wire length.
     mbuf_t m = nullptr;
     unsigned int maxchunks = 1u;
-    if (mbuf_allocpacket(MBUF_DONTWAIT, len, &maxchunks, &m) != 0 || !m) {
-        __atomic_fetch_add(&gEthRxDropped, 1u, __ATOMIC_RELAXED);
-        return;
-    }
-    if (mbuf_copyback(m, 0, len, eth, MBUF_DONTWAIT) != 0) {
+    if (mbuf_allocpacket(MBUF_DONTWAIT, len + 3u, &maxchunks, &m) == 0 && m) {
+        auto *base = static_cast<uint8_t *>(mbuf_datastart(m));
+        const size_t pad = (0u - (reinterpret_cast<uintptr_t>(base) + 14u)) & 3u;
+        if (base && !mbuf_next(m) && mbuf_maxlen(m) >= len + pad &&
+            mbuf_setdata(m, base + pad, len) == 0) {
+            memcpy(base + pad, eth, len);
+            mbuf_pkthdr_setlen(m, len);
+            ctrl->deliverRxMbuf(m, static_cast<UInt32>(len));
+            return;
+        }
         mbuf_freem(m);
-        __atomic_fetch_add(&gEthRxDropped, 1u, __ATOMIC_RELAXED);
-        return;
     }
-    mbuf_pkthdr_setlen(m, len);
-    ctrl->deliverRxMbuf(m, static_cast<UInt32>(len));
+    __atomic_fetch_add(&gEthRxNoBuf, 1u, __ATOMIC_RELAXED);
 }
 
-extern "C" void fydetab_eth_rx_flush(void) {
-    if (FydetabEthernetController *ctrl = gEthCtrl) ctrl->flushRx();
+// Sample at the radio heartbeat and on carrier changes, never per packet.
+// RX counts handoffs to IONetworkInterface. TX counts queue admissions.
+// Neither counter claims successful delivery to an application or a peer.
+extern "C" void fydetab_eth_stats(void) {
+    printf("FydetabEthernet: bridge rx=%u down=%u invalid=%u nobuf=%u tx=%u refused=%u\n",
+           __atomic_load_n(&gEthRxEnqueued, __ATOMIC_RELAXED),
+           __atomic_load_n(&gEthRxDropped, __ATOMIC_RELAXED),
+           __atomic_load_n(&gEthRxInvalid, __ATOMIC_RELAXED),
+           __atomic_load_n(&gEthRxNoBuf, __ATOMIC_RELAXED),
+           __atomic_load_n(&gEthTxAccepted, __ATOMIC_RELAXED),
+           __atomic_load_n(&gEthTxRefused, __ATOMIC_RELAXED));
 }
 
-extern "C" void fydetab_eth_set_link(int up, uint64_t speed_bps) {
-    __atomic_store_n(&gRadio, true, __ATOMIC_RELEASE);
-    if (FydetabEthernetController *ctrl = gEthCtrl) ctrl->updateLink(up != 0, speed_bps);
+extern "C" bool fydetab_eth_sync_mac(const uint8_t mac[6]) {
+    FydetabEthernetController *ctrl = gEthCtrl;
+    if (!ctrl || !ctrl->iface()) return false;
+    ifnet_t net = ctrl->iface()->getIfnet();
+    uint8_t actual[6] = {};
+    if (!net || ifnet_set_lladdr(net, mac, 6) ||
+        ifnet_lladdr_copy_bytes(net, actual, 6) || memcmp(actual, mac, 6)) return false;
+    uint64_t address = 0;
+    memcpy(&address, mac, 6);
+    __atomic_store_n(&gEthMac, address, __ATOMIC_RELEASE);
+    ctrl->updateMacProperty(mac);
+    if (OSData *addr = OSData::withBytes(mac, 6u)) {
+        ctrl->iface()->setProperty("IOMACAddress", addr);
+        addr->release();
+    }
+    char name[16] = {};
+    snprintf(name, sizeof(name), "%s%u", ctrl->iface()->getNamePrefix(), ctrl->iface()->getUnitNumber());
+    ctrl->setProperty(FY_WIFI_INTERFACE, name);
+    return true;
+}
+
+extern "C" void fydetab_eth_wifi_status(unsigned state, unsigned result, unsigned aps) {
+    if (FydetabEthernetController *ctrl = gEthCtrl) {
+        if (state == NW_STA_IDLE || state == NW_STA_UP) {
+            // Stream one nw_bss_info at a time (~440 B) to keep XNU kernel stack usage < 2 KiB.
+            FydetabWifiApInfo list[FY_WIFI_MAX_APS];
+            size_t count = 0;
+            const int total = nw_wifi_bss_count();
+            const int limit = total > 64 ? 64 : (total > 0 ? total : 0);
+            struct nw_bss_info raw;
+            for (int i = 0; i < limit; ++i) {
+                if (nw_wifi_bss_get(i, &raw) == 0)
+                    FydetabWifiAddAp(&raw, list, &count, FY_WIFI_MAX_APS);
+            }
+            FydetabWifiSortAps(list, count);
+            if (OSData *scanData = count ? OSData::withBytes(list, static_cast<unsigned int>(count * sizeof(list[0])))
+                                         : OSData::withCapacity(0)) {
+                ctrl->setProperty(FY_WIFI_SCAN_LIST, scanData);
+                scanData->release();
+            }
+        } else if (state == NW_STA_OFF) {
+            ctrl->removeProperty(FY_WIFI_SCAN_LIST);
+        }
+        ctrl->updateLink(state == NW_STA_UP);
+        ctrl->setProperty(FY_WIFI_COUNT, aps, 32);
+        ctrl->setProperty(FY_WIFI_RESULT, result, 32);
+        ctrl->setProperty(FY_WIFI_STATE, state, 32);
+    }
 }
 
 extern "C" void fydetab_ethernet_probe(void) {
@@ -298,4 +492,5 @@ extern "C" void fydetab_ethernet_probe(void) {
         return;
     }
     IOLog("FydetabEthernet: en0 controller started cleanly\n");
+    fydetab_wifi_start();
 }

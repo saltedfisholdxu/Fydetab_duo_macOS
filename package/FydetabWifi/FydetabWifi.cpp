@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // FydetabWifi: Ampak AP6275P (Broadcom BCM43752A2, chip 0xaae8 rev 2, PCI 14e4:449d)
-// PCIe 2.0 x1 (RK3588S pcie2x1l2, segment 4) FullMAC MsgBuf driver for Fydetab Duo iPadOS.
+// PCIe 2.0 x1 (RK3588S pcie2x1l2, segment 4) FullMAC MsgBuf driver for Fydetab Duo macOS.
 //
 // Pipeline:
 //   1. Map PCIe segment 4 APB/DBI/CFG0 + endpoint BAR0 (32 KiB) & BAR2 (TCM/RAM, 4-8 MiB).
 //   2. Scan AXI/DMP EROM from ChipCommon + 0xfc to locate ChipCommon, PCIe2, ARM CR4, 802.11 cores.
 //   3. Put ARM CR4 + D11 cores passive, compute TCM RAM size from CR4 bank registers (rambase 0x170000).
 //   4. Download fw_bcm43752a2_pcie_ag.bin + stripped nvram_AP6275P.txt into BAR2 TCM, verify readback,
-//      write reset vector at TCM+0, release CR4, poll shared_info pointer at end of RAM, dump FW console.
+//      write reset vector at TCM+0, release CR4, poll shared_info pointer at end of RAM.
 //   5. Allocate one 1 MiB contiguous cache-line-isolated DMA pool (< 2^40, non-coherent dc civac),
 //      program MsgBuf v5/v6/v7 common rings & host DMA indices, assert HOSTRDY, post RX/Event/IOCTL buffers.
 //   6. Run Broadcom WLC init (ver, cur_etheraddr, CLM blob upload, mpc=0, allmulti=1, event_msgs, WLC_UP),
-//      initial RF scan, and register en0 / IO80211 / wifid via WifiNet.cpp (nw_abi.h).
+//      initial RF scan, and connect to the existing IONetworkingFamily en0 controller.
 //
-// Boot-args:
-//   fydetab-wifi=0..5  (default 5: full en0 + Settings Wi-Fi pane; 0=off, 1=probe, 2=fw, 3=scan, 5=net)
-//   fydetab-wifi-join=0|1 (default 1: use optional local .cache/firmware/join.txt if embedded)
+// fydetab-wifi=0 off, 1 probe, 2 firmware, 3 scan, 5 (default) station.
+// The station never reads a saved profile or copies credentials into the image.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
@@ -30,13 +29,14 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "nw_abi.h"
-#include "wifi_fw.inc"
+#include "FydetabWifiControl.h"
+#include <wifi_fw.inc>
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern "C" void fydetab_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
-extern "C" void fydetab_wifi_net_start(const uint8_t mac[6]);
-extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" void fydetab_eth_stats(void);
+extern "C" bool fydetab_eth_sync_mac(const uint8_t mac[6]);
+extern "C" void fydetab_eth_wifi_status(unsigned state, unsigned result, unsigned aps);
+extern "C" void fydetab_eth_rx_frame(const uint8_t *eth, size_t len);
 extern "C" kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 extern "C" void thread_set_thread_name(thread_t thread, const char *name);
 extern "C" void thread_deallocate(thread_t thread);
@@ -387,7 +387,6 @@ const PcieRegInfo *gReg = &kRegInfoDefault;
 Core *gCoreCc, *gCorePcie2, *gCoreArm;
 
 // ---- Device-nGnRnE safe TCM (BAR2) accessors ----
-uint8_t tcmRead8(uint32_t off) { return gBar2[off]; }
 uint16_t tcmRead16(uint32_t off) {
   return *reinterpret_cast<volatile uint16_t *>(gBar2 + off);
 }
@@ -661,36 +660,12 @@ struct SharedInfo {
   uint32_t rxDataOffset;
   uint32_t h2dMbDataAddr, d2hMbDataAddr;
   uint32_t ringInfoAddr;
-  uint32_t consBase, consBuf, consSize, consReadIdx;
   uint8_t dmaIdxSz;  // 0 = TCM indices, 2 = 16-bit host DMA indices, 4 = 32-bit host DMA indices
   uint16_t maxFlowRings, maxSubRings, maxCplRings;
 } gSh;
 
-void dumpFwConsole(const char *tag) {
-  if (!gSh.consBase || !gSh.consBuf || !gSh.consSize || gSh.consSize > 65536u) return;
-  const uint32_t widx = tcmRead32(gSh.consBase + 16);
-  if (widx >= gSh.consSize || widx == gSh.consReadIdx) return;
-  char line[140];
-  unsigned pos = 0, lines = 0;
-  uint32_t guard = 0;
-  while (gSh.consReadIdx != widx && guard++ < gSh.consSize) {
-    const char ch = static_cast<char>(tcmRead8(gSh.consBuf + gSh.consReadIdx));
-    gSh.consReadIdx = (gSh.consReadIdx + 1u) % gSh.consSize;
-    if (ch == '\r' || ch == 0) continue;
-    if (ch == '\n' || pos >= sizeof(line) - 2) {
-      if (ch != '\n') line[pos++] = ch;
-      line[pos] = 0;
-      if (pos > 0 && lines++ < 48) printf("fydetab-wifi: fw[%s]: %s\n", tag, line);
-      pos = 0;
-    } else {
-      line[pos++] = ch;
-    }
-  }
-  if (pos > 0 && lines < 48) {
-    line[pos] = 0;
-    printf("fydetab-wifi: fw[%s]: %s\n", tag, line);
-  }
-}
+// No firmware console dumps. Association diagnostics must not contain network identifiers.
+bool gFirmwareHalted;
 
 // ---- Single contiguous DMA pool (cache-line isolated) ----
 constexpr size_t kDmaPoolBytes = 1024u * 1024u;  // 1 MiB contiguous < 2^40
@@ -743,6 +718,7 @@ constexpr unsigned kRingTxCplDepth = 256;
 constexpr unsigned kRingRxCplDepth = 256;
 constexpr unsigned kFlowRingDepth = 128;
 
+constexpr unsigned kNumIoctlReqBufs = 4;
 constexpr unsigned kNumIoctlRespBufs = 8;
 constexpr unsigned kNumEventBufs = 16;
 constexpr unsigned kNumRxDataBufs = 192;
@@ -782,8 +758,8 @@ uint64_t gScratchPhys, gRingUpdPhys;
 uint8_t *gIdxH2dW, *gIdxH2dR, *gIdxD2hW, *gIdxD2hR;
 uint64_t gIdxH2dWPhys, gIdxH2dRPhys, gIdxD2hWPhys, gIdxD2hRPhys;
 
-uint8_t *gIoctlReqVirt;
-uint64_t gIoctlReqPhys;
+uint8_t *gIoctlReqVirt[kNumIoctlReqBufs];
+uint64_t gIoctlReqPhys[kNumIoctlReqBufs];
 uint8_t *gIoctlRespVirt[kNumIoctlRespBufs];
 uint64_t gIoctlRespPhys[kNumIoctlRespBufs];
 uint8_t *gEventVirt[kNumEventBufs];
@@ -820,8 +796,9 @@ void ringDoorbell() {
 
 uint16_t ringAvailWrite(MsgRing &r) {
   uint16_t avail = (r.rPtr <= r.wPtr) ? static_cast<uint16_t>(r.depth - r.wPtr + r.rPtr) : static_cast<uint16_t>(r.rPtr - r.wPtr);
-  if (avail <= 1) {
+  if (avail <= 1 || r.rPtr >= r.depth) {
     r.rPtr = readRingIdx(r.hostRPtr, r.tcmROff);
+    if (r.rPtr >= r.depth) return 0;
     avail = (r.rPtr <= r.wPtr) ? static_cast<uint16_t>(r.depth - r.wPtr + r.rPtr) : static_cast<uint16_t>(r.rPtr - r.wPtr);
   }
   return avail > 1 ? static_cast<uint16_t>(avail - 1) : 0;
@@ -857,9 +834,9 @@ void handleMbData() {
   if (!v) return;
   tcmWrite32(gSh.d2hMbDataAddr, 0);
   if (v & kD2hDevDsEnterReq) sendMbData(kH2dHostDsAck);
-  if (v & kD2hDevFwHalt) {
+  if (!gFirmwareHalted && (v & kD2hDevFwHalt)) {
     printf("fydetab-wifi: FW HALT mailbox (%#x)\n", v);
-    dumpFwConsole("halt");
+    gFirmwareHalted = true;
   }
 }
 
@@ -918,15 +895,100 @@ void onData(const uint8_t *eth, unsigned length);
 
 // ---- MsgBuf control & flowring state ----
 uint16_t gTransId;
-bool gIoctlDone;
+// Only the firmware thread can issue a command or drain a completion.
+// Keep a small rotating pool of DMA request buffers so a timed-out command
+// stays quarantined (protecting in-flight firmware DMA and PMK wipe semantics)
+// without permanently freezing subsequent control IOCTLs.
+enum IoctlState { kIoctlIdle, kIoctlPending, kIoctlDone };
+IoctlState gIoctlState = kIoctlIdle;
 int16_t gIoctlStatus;
 uint16_t gIoctlRespLen;
-uint32_t gIoctlRespPktId;
-uint16_t gIoctlRespTransId;
+unsigned gIoctlRespIndex, gIoctlActiveSlot;
+uint16_t gIoctlActiveTid;
+constexpr uint64_t kIoctlQuarantineReclaimUs = 30000000ull;
+bool gIoctlReqInUse[kNumIoctlReqBufs];
+bool gIoctlReqTimedOut[kNumIoctlReqBufs];
+uint16_t gIoctlReqTid[kNumIoctlReqBufs];
+unsigned gIoctlReqWipe[kNumIoctlReqBufs];
+uint64_t gIoctlReqTimedOutUs[kNumIoctlReqBufs];
+unsigned gIoctlReqCursor, gStatIoctlTimeouts;
+static_assert(kNumIoctlRespBufs <= 32);
+uint32_t gIoctlReturned, gIoctlSeen;
+uint16_t gIoctlLastTid[kNumIoctlRespBufs];
 
-enum FlowState { kFlowClosed = 0, kFlowCreating = 1, kFlowOpen = 2 };
+void wipeIoctlSlot(unsigned slot) {
+  if (slot < kNumIoctlReqBufs && gIoctlReqWipe[slot]) {
+    if (gIoctlReqVirt[slot]) {
+      FydetabWifiWipe(gIoctlReqVirt[slot], gIoctlReqWipe[slot]);
+      dmaFlush(gIoctlReqVirt[slot], gIoctlReqWipe[slot]);
+    }
+    gIoctlReqWipe[slot] = 0;
+  }
+}
+
+int allocIoctlReqSlot() {
+  // Proactively wipe and reclaim any orphaned slot past the quarantine window
+  // so expired PMK buffers never linger even while other slots are free.
+  const uint64_t now = nowUs();
+  for (unsigned i = 0; i < kNumIoctlReqBufs; ++i) {
+    if (gIoctlReqInUse[i] && gIoctlReqTimedOut[i] &&
+        now - gIoctlReqTimedOutUs[i] >= kIoctlQuarantineReclaimUs) {
+      wipeIoctlSlot(i);
+      gIoctlReqInUse[i] = false;
+      gIoctlReqTimedOut[i] = false;
+    }
+  }
+  for (unsigned i = 0; i < kNumIoctlReqBufs; ++i) {
+    const unsigned idx = (gIoctlReqCursor + i) % kNumIoctlReqBufs;
+    if (!gIoctlReqInUse[idx]) {
+      gIoctlReqCursor = (idx + 1u) % kNumIoctlReqBufs;
+      return static_cast<int>(idx);
+    }
+  }
+  return -1;
+}
+
+// Deferred until the batch is drained. Never repost the selected response
+// while dcmd() is still reading it. Keep unposted buffers if the ring fills.
+void repostIoctlResponses() {
+  for (unsigned i = 0; gIoctlReturned && i < kNumIoctlRespBufs; ++i) {
+    const uint32_t bit = 1u << i;
+    if (!(gIoctlReturned & bit) || (gIoctlState == kIoctlDone && gIoctlRespIndex == i)) continue;
+    if (!postIoctlRespBuf(i)) break;
+    gIoctlReturned &= ~bit;
+  }
+}
+
+// The station has one hardware TX flow. The firmware owns its memory from
+// CREATE until DELETE completes. TX completions use a separate D2H ring and
+// can arrive after the DELETE response. Never recycle an outstanding ID.
+enum FlowState {
+  kFlowClosed = 0, kFlowCreating = 1, kFlowOpen = 2,
+  kFlowWantCreate, kFlowCancelling, kFlowWantDelete, kFlowDeleting,
+  kFlowDraining, kFlowBlocked
+};
+constexpr uint16_t kStationFlowId = 2;
+constexpr uint64_t kFlowTimeoutMs = 3000;
 FlowState gFlowState = kFlowClosed;
 uint64_t gFlowReqMs;
+
+bool txOwned() {
+  for (bool inUse : gTxInUse) if (inUse) return true;
+  return false;
+}
+
+bool retiringTxFlow() {
+  return gFlowState == kFlowCancelling || gFlowState == kFlowWantDelete ||
+         gFlowState == kFlowDeleting || gFlowState == kFlowDraining ||
+         gFlowState == kFlowBlocked;
+}
+
+void blockTxFlow(unsigned status) {
+  // Ambiguous ownership: leave the DMA pool pinned until a device reset.
+  printf("fydetab-wifi: TX flow offline state=%u status=%u, reboot required\n",
+         static_cast<unsigned>(gFlowState), status);
+  gFlowState = kFlowBlocked;
+}
 
 uint32_t gStatEvents, gStatRxData, gStatTxPost, gStatTxCmplt, gStatIoctls, gStatRingErr;
 
@@ -937,11 +999,42 @@ void processMsg(const uint8_t *buf) {
       break;
     case kMsgIoctlCmplt: {
       const auto *resp = reinterpret_cast<const MsgIoctlResp *>(buf);
+      const unsigned idx = resp->msg.request_id - kPktIdIoctlBase;
+      if (idx >= kNumIoctlRespBufs) break;
+      const uint32_t bit = 1u << idx;
+      const bool liveMatch = gIoctlState == kIoctlPending && resp->trans_id == gIoctlActiveTid;
+      int lateSlot = -1;
+      if (!liveMatch) {
+        for (unsigned s = 0; s < kNumIoctlReqBufs; ++s) {
+          if (gIoctlReqInUse[s] && gIoctlReqTimedOut[s] && gIoctlReqTid[s] == resp->trans_id) {
+            lateSlot = static_cast<int>(s);
+            break;
+          }
+        }
+      }
+      const bool matches = liveMatch || lateSlot >= 0;
+      // Suppress duplicates before and after repost. A live or quarantined match
+      // wins when the 16-bit transaction number wraps back to its old value.
+      if ((gIoctlReturned & bit) ||
+          (!matches && (gIoctlSeen & bit) && gIoctlLastTid[idx] == resp->trans_id)) break;
+      gIoctlReturned |= bit;
+      gIoctlSeen |= bit;
+      gIoctlLastTid[idx] = resp->trans_id;
+      if (!matches) break;
+      if (lateSlot >= 0) {
+        const unsigned s = static_cast<unsigned>(lateSlot);
+        wipeIoctlSlot(s);
+        gIoctlReqInUse[s] = false;
+        gIoctlReqTimedOut[s] = false;
+        break;
+      }
+      wipeIoctlSlot(gIoctlActiveSlot);
+      gIoctlReqInUse[gIoctlActiveSlot] = false;
+      gIoctlReqTimedOut[gIoctlActiveSlot] = false;
       gIoctlStatus = static_cast<int16_t>(resp->compl_hdr.status);
       gIoctlRespLen = resp->resp_len;
-      gIoctlRespPktId = resp->msg.request_id;
-      gIoctlRespTransId = resp->trans_id;
-      gIoctlDone = true;
+      gIoctlRespIndex = idx;
+      gIoctlState = kIoctlDone;
       break;
     }
     case kMsgWlEvent: {
@@ -980,26 +1073,38 @@ void processMsg(const uint8_t *buf) {
     case kMsgTxStatus: {
       const auto *tx = reinterpret_cast<const MsgTxStatus *>(buf);
       const uint32_t pid = tx->msg.request_id;
-      if (pid >= 1 && pid <= kNumTxDataBufs) {
+      if (gFlowState != kFlowBlocked && pid >= 1 && pid <= kNumTxDataBufs && gTxInUse[pid - 1]) {
         gTxInUse[pid - 1] = false;
         gStatTxCmplt++;
+        if (gFlowState == kFlowDraining && !txOwned()) gFlowState = kFlowClosed;
       }
       break;
     }
     case kMsgFlowRingCreateCmplt: {
       const auto *fr = reinterpret_cast<const MsgFlowRingResp *>(buf);
-      if (fr->compl_hdr.status == 0) {
+      if (fr->compl_hdr.flow_ring_id != kStationFlowId ||
+          (gFlowState != kFlowCreating && gFlowState != kFlowCancelling)) break;
+      if (fr->compl_hdr.status) {
+        blockTxFlow(fr->compl_hdr.status);
+      } else if (gFlowState == kFlowCancelling) {
+        gFlowState = kFlowWantDelete;
+        gFlowReqMs = nowMs();
+      } else {
         gFlowState = kFlowOpen;
         printf("fydetab-wifi: TX flowring %u open\n", fr->compl_hdr.flow_ring_id);
-      } else {
-        gFlowState = kFlowClosed;
-        printf("fydetab-wifi: TX flowring %u create failed (status=%u)\n", fr->compl_hdr.flow_ring_id, fr->compl_hdr.status);
       }
       break;
     }
-    case kMsgFlowRingDeleteCmplt:
-      gFlowState = kFlowClosed;
+    case kMsgFlowRingDeleteCmplt: {
+      const auto *fr = reinterpret_cast<const MsgFlowRingResp *>(buf);
+      if (fr->compl_hdr.flow_ring_id != kStationFlowId || gFlowState != kFlowDeleting) break;
+      if (fr->compl_hdr.status) blockTxFlow(fr->compl_hdr.status);
+      else if (txOwned()) {
+        gFlowState = kFlowDraining;
+        gFlowReqMs = nowMs();
+      } else gFlowState = kFlowClosed;
       break;
+    }
     case kMsgGenStatus:
     case kMsgRingStatus: {
       const auto *st = reinterpret_cast<const MsgFlowRingResp *>(buf);
@@ -1043,6 +1148,7 @@ bool service() {
   any |= drainD2hRing(gRings[4]);  // RX complete
   any |= drainD2hRing(gRings[3]);  // TX complete
   any |= drainD2hRing(gRings[2]);  // Control complete
+  if (!gFirmwareHalted && gIoctlReturned) repostIoctlResponses();
   return any;
 }
 
@@ -1064,12 +1170,15 @@ int dcmd(uint32_t cmd, bool set, const uint8_t *in, unsigned inLen, uint8_t *out
   if (len == 0) len = 4;
   if (len > kIoctlBufSize) return kErrSize;
 
-  memset(gIoctlReqVirt, 0, len);
-  if (in && inLen) memcpy(gIoctlReqVirt, in, inLen);
-  dmaFlush(gIoctlReqVirt, len);
-
+  if (gFirmwareHalted || gIoctlState != kIoctlIdle) return kErrTimeout;
+  const int slotIdx = allocIoctlReqSlot();
+  if (slotIdx < 0) return kErrTimeout;
+  const unsigned reqSlot = static_cast<unsigned>(slotIdx);
   uint8_t *slot = ringReserveWrite(gRings[0]);
   if (!slot) return kErrSend;
+  memset(gIoctlReqVirt[reqSlot], 0, len);
+  if (in && inLen) memcpy(gIoctlReqVirt[reqSlot], in, inLen);
+  dmaFlush(gIoctlReqVirt[reqSlot], len);
   memset(slot, 0, gRings[0].itemLen);
   const uint16_t tid = ++gTransId;
   auto *req = reinterpret_cast<MsgIoctlReq *>(slot);
@@ -1081,34 +1190,42 @@ int dcmd(uint32_t cmd, bool set, const uint8_t *in, unsigned inLen, uint8_t *out
   req->trans_id = tid;
   req->input_buf_len = static_cast<uint16_t>(len);
   req->output_buf_len = static_cast<uint16_t>(len);
-  req->req_buf_addr.low = static_cast<uint32_t>(gIoctlReqPhys & 0xffffffffu);
-  req->req_buf_addr.high = static_cast<uint32_t>(gIoctlReqPhys >> 32);
+  req->req_buf_addr.low = static_cast<uint32_t>(gIoctlReqPhys[reqSlot] & 0xffffffffu);
+  req->req_buf_addr.high = static_cast<uint32_t>(gIoctlReqPhys[reqSlot] >> 32);
 
-  gIoctlDone = false;
+  gIoctlReqInUse[reqSlot] = true;
+  gIoctlReqTimedOut[reqSlot] = false;
+  gIoctlReqTid[reqSlot] = tid;
+  gIoctlReqWipe[reqSlot] = cmd == kCmdSetWsecPmk ? len : 0;
+  gIoctlActiveSlot = reqSlot;
+  gIoctlActiveTid = tid;
+  gIoctlState = kIoctlPending;
   gStatIoctls++;
   ringCommitWrite(gRings[0], slot);
 
   const uint64_t began = nowUs();
   unsigned spins = 0;
   for (;;) {
-    if (gIoctlDone) {
-      gIoctlDone = false;
-      const uint32_t pid = gIoctlRespPktId;
-      const uint16_t rlen = gIoctlRespLen;
-      const int16_t st = gIoctlStatus;
-      const uint16_t rtid = gIoctlRespTransId;
-      if (pid >= kPktIdIoctlBase && pid < kPktIdIoctlBase + kNumIoctlRespBufs) {
-        const unsigned idx = pid - kPktIdIoctlBase;
-        if (rtid == tid && out && outLen && rlen) {
-          dmaFlush(gIoctlRespVirt[idx], rlen <= kIoctlBufSize ? rlen : kIoctlBufSize);
-          const unsigned copy = rlen < outLen ? rlen : outLen;
-          memcpy(out, gIoctlRespVirt[idx], copy);
-        }
-        (void)postIoctlRespBuf(idx);
+    if (gIoctlState == kIoctlDone) {
+      if (out && outLen && gIoctlRespLen) {
+        const unsigned copy = gIoctlRespLen < outLen ? gIoctlRespLen : outLen;
+        dmaFlush(gIoctlRespVirt[gIoctlRespIndex], copy);
+        memcpy(out, gIoctlRespVirt[gIoctlRespIndex], copy);
       }
-      if (rtid == tid) return st;
+      gIoctlState = kIoctlIdle;
+      if (!gFirmwareHalted) repostIoctlResponses();
+      return gIoctlStatus;
     }
-    if (nowUs() - began > timeoutMs * 1000ull) return kErrTimeout;
+    const uint64_t now = nowUs();
+    if (gFirmwareHalted || now - began > timeoutMs * 1000ull) {
+      gIoctlReqTimedOut[reqSlot] = true;
+      gIoctlReqTimedOutUs[reqSlot] = now;
+      gIoctlState = kIoctlIdle;
+      if (gStatIoctlTimeouts++ < 16)
+        printf("fydetab-wifi: ioctl cmd=%u tid=%u timed out (slot=%u)\n", cmd, tid, reqSlot);
+      if (!gFirmwareHalted) repostIoctlResponses();
+      return kErrTimeout;
+    }
     if (!service()) idle(spins);
   }
 }
@@ -1158,8 +1275,8 @@ int cmdSetInt(uint32_t cmd, uint32_t value) {
 }
 
 // ---- CLM regulatory blob upload (brcmfmac/common.c: brcmf_c_download_blob) ----
-void uploadClmBlob() {
-  if (!kWifiClmSize) return;
+bool uploadClmBlob() {
+  if (!kWifiClmSize) return false;
   constexpr unsigned kMaxChunk = 1400;
   uint8_t buf[12 + kMaxChunk];
   uint16_t dlFlag = 0x0002u;  // DL_BEGIN
@@ -1181,6 +1298,7 @@ void uploadClmBlob() {
   uint8_t st[4] = {};
   const int stRc = iovarGet("clmload_status", st, 4);
   printf("fydetab-wifi: CLM upload (%u B) rc=%d status=%u (stRc=%d)\n", kWifiClmSize, rc, le32(st), stRc);
+  return !rc && !stRc && !le32(st);
 }
 
 // ---- BSS list, WLC events, scan & station state (matches Evb10Wifi / WifiNet nw_abi.h) ----
@@ -1272,14 +1390,20 @@ struct Event {
 
 void onConnEvent(const Event &e);
 volatile bool gScanActive, gScanFinished;
+uint16_t gScanSync = 0x1233u; // keep the board-proven first request ID
 unsigned gScanResults;
 bool gLinkUp;
 bool gScanV2;
 uint8_t gMac[6];
 
 void onEscanResult(const Event &e) {
+  if (!gScanActive || e.ifidx != 0) return;
+  // A final event can have no body. Discard stale tagged completions
+  // and never accept partial records without our current scan ID.
+  const uint16_t id = e.dataLen >= 10 ? le16(e.data + 8) : 0;
+  if (id && id != gScanSync) return;
   if (e.status == kEvStatusPartial) {
-    if (e.dataLen < 12 || le16(e.data + 8) != 0x1234) return;
+    if (e.dataLen < 12 || id != gScanSync) return;
     const unsigned count = le16(e.data + 10);
     const uint8_t *rec = e.data + 12;
     unsigned left = e.dataLen - 12;
@@ -1317,9 +1441,7 @@ void handleEvent(const uint8_t *eth, unsigned length) {
   }
   static unsigned shown;
   if (shown++ < 64)
-    printf("fydetab-wifi: event %u st=%u rsn=%u flg=%x auth=%u len=%u %02x:%02x:%02x:%02x:%02x:%02x\n",
-           e.type, e.status, e.reason, e.flags, e.authType, e.dataLen,
-           e.addr[0], e.addr[1], e.addr[2], e.addr[3], e.addr[4], e.addr[5]);
+    printf("fydetab-wifi: event %u st=%u rsn=%u flg=%x\n", e.type, e.status, e.reason, e.flags);
   onConnEvent(e);
 }
 
@@ -1329,7 +1451,8 @@ int runEscan(const uint8_t *ssid, unsigned ssidLen) {
   unsigned fixed = 0;
   put32(p, gScanV2 ? 2u : 1u);
   put16(p + 4, 1u);       // WL_ESCAN_ACTION_START
-  put16(p + 6, 0x1234u);  // sync_id
+  if (++gScanSync == 0) ++gScanSync;
+  put16(p + 6, gScanSync);
   if (gScanV2) {
     fixed = 72;
     put16(p + 8, 2u);
@@ -1358,7 +1481,15 @@ int runEscan(const uint8_t *ssid, unsigned ssidLen) {
   if (ssidLen > 32) ssidLen = 32;
   put32(p + at, ssidLen);
   if (ssidLen) memcpy(p + at + 4, ssid, ssidLen);
-  return iovarSet("escan", p, at + 36);
+  // dcmd() drains incoming events while waiting for its own reply.
+  // Publish before that call, never re-arm an already completed scan.
+  gScanActive = true;
+  const int rc = iovarSet("escan", p, at + 36);
+  if (rc) {
+    gScanActive = false;
+    gScanFinished = false;
+  }
+  return rc;
 }
 
 // ---- Station queues & state ----
@@ -1383,8 +1514,9 @@ char gReqPass[65];
 unsigned gReqPassLen;
 
 unsigned gLevel = 5;
-bool gUserControl, gConnecting, gPskJoin, gRefresh, gDisassoc, gReady;
+bool gConnecting, gPskJoin, gRefresh, gDisassoc, gReady;
 bool gPendingConnectDone;
+bool gJoinPosted, gJoinComplete;
 int gPendingConnectResult;
 uint64_t gConnectBegan, gScanBegan;
 constexpr uint64_t kConnectTimeoutMs = 25000;
@@ -1416,23 +1548,51 @@ void setState(uint32_t state) {
 }
 
 void deleteTxFlowRing() {
-  if (gFlowState == kFlowClosed) return;
-  uint8_t *slot = ringReserveWrite(gRings[0]);
-  if (slot) {
-    memset(slot, 0, gRings[0].itemLen);
-    auto *del = reinterpret_cast<MsgFlowRingDelete *>(slot);
-    del->msg.msgtype = kMsgFlowRingDelete;
-    del->msg.ifidx = 0;
-    del->flow_ring_id = 2;  // BRCMF_H2D_MSGRING_FLOWRING_IDSTART
-    del->reason = 0;
-    ringCommitWrite(gRings[0], slot);
+  // This may be called inside processMsg(). Defer control-ring writes until
+  // all completions for this pass have been consumed. Repeated link-down
+  // events must not restart the deadline.
+  if (gFlowState == kFlowWantCreate) {
+    gFlowState = kFlowClosed;  // no CREATE was posted
+  } else if (gFlowState == kFlowCreating) {
+    gFlowState = kFlowCancelling;
+  } else if (gFlowState == kFlowOpen) {
+    gFlowState = kFlowWantDelete;
+    gFlowReqMs = nowMs();
   }
-  gFlowState = kFlowClosed;
-  for (unsigned i = 0; i < kNumTxDataBufs; ++i) gTxInUse[i] = false;
+}
+
+// Run even with carrier down and an empty TX queue. A full control ring
+// leaves the request pending, with no changes to the DMA descriptors.
+void advanceTxFlow() {
+  if (gFlowState == kFlowClosed || gFlowState == kFlowOpen || gFlowState == kFlowBlocked) return;
+  if (nowMs() - gFlowReqMs >= kFlowTimeoutMs) {
+    blockTxFlow(0xffffu);
+    return;
+  }
+  if (gFlowState != kFlowWantDelete) return;
+  uint8_t *slot = ringReserveWrite(gRings[0]);
+  if (!slot) return;
+  memset(slot, 0, gRings[0].itemLen);
+  auto *del = reinterpret_cast<MsgFlowRingDelete *>(slot);
+  del->msg.msgtype = kMsgFlowRingDelete;
+  del->flow_ring_id = kStationFlowId;
+  gFlowState = kFlowDeleting;
+  gFlowReqMs = nowMs();
+  ringCommitWrite(gRings[0], slot);
 }
 
 void createTxFlowRing(const uint8_t da[6]) {
-  if (gFlowState != kFlowClosed) return;
+  if (gFlowState == kFlowClosed) {
+    if (txOwned()) {
+      blockTxFlow(0xfffeu);
+      return;
+    }
+    gFlowState = kFlowWantCreate;
+    gFlowReqMs = nowMs();
+  }
+  if (gFlowState != kFlowWantCreate) return;
+  uint8_t *slot = ringReserveWrite(gRings[0]);
+  if (!slot) return;
   memset(gTxFlowRing.buf, 0, static_cast<size_t>(gTxFlowRing.depth) * gTxFlowRing.itemLen);
   dmaFlush(gTxFlowRing.buf, static_cast<size_t>(gTxFlowRing.depth) * gTxFlowRing.itemLen);
   gTxFlowRing.rPtr = 0;
@@ -1440,8 +1600,6 @@ void createTxFlowRing(const uint8_t da[6]) {
   writeRingIdx(gTxFlowRing.hostRPtr, gTxFlowRing.tcmROff, 0);
   writeRingIdx(gTxFlowRing.hostWPtr, gTxFlowRing.tcmWOff, 0);
 
-  uint8_t *slot = ringReserveWrite(gRings[0]);
-  if (!slot) return;
   memset(slot, 0, gRings[0].itemLen);
   auto *cr = reinterpret_cast<MsgFlowRingCreate *>(slot);
   cr->msg.msgtype = kMsgFlowRingCreate;
@@ -1450,7 +1608,7 @@ void createTxFlowRing(const uint8_t da[6]) {
   memcpy(cr->sa, gMac, 6);
   cr->tid = 0;
   cr->if_flags = 0;
-  cr->flow_ring_id = 2;
+  cr->flow_ring_id = kStationFlowId;
   cr->tc = 0;
   cr->priority = 0;
   cr->int_vector = 0;
@@ -1465,9 +1623,14 @@ void createTxFlowRing(const uint8_t da[6]) {
 
 void finishConnect(int result) {
   if (!gConnecting) return;
-  gConnecting = false;
-  // Defer connect_done notification to handleRequests() so refreshStatus() populates BSSID, primary
-  // channel, non-zero RSSI, and WLC_GET_BSS_INFO IEs into gBss[] BEFORE wifid/Settings receive events.
+  // SET_SSID (open) or PSK_SUP (WPA2) and carrier can arrive in either
+  // order. Never report a usable interface until both have arrived.
+  if (result == NW_RES_OK && !gLinkUp) {
+    gJoinComplete = true;
+    return;
+  }
+  gConnecting = gJoinPosted = gJoinComplete = false;
+  // Query current interface state outside the completion callback.
   gPendingConnectResult = result;
   gPendingConnectDone = true;
 }
@@ -1475,8 +1638,15 @@ void finishConnect(int result) {
 void linkLost(int reason) {
   IOLockLock(gLock);
   const bool wasUp = gSt.state == NW_STA_UP;
-  if (wasUp) gSt.state = NW_STA_IDLE;
+  if (wasUp) {
+    gSt.state = NW_STA_IDLE;
+    gSt.result = NW_RES_FAILED;
+  }
+  gTxOut = gTxIn;  // A stale datagram must never reach a different AP.
   IOLockUnlock(gLock);
+  gLinkUp = false;
+  if (gConnecting && gJoinPosted) finishConnect(NW_RES_FAILED);
+  if (gPendingConnectDone && gPendingConnectResult == NW_RES_OK) gPendingConnectResult = NW_RES_FAILED;
   deleteTxFlowRing();
   if (!wasUp) return;
   printf("fydetab-wifi: link lost (reason %d)\n", reason);
@@ -1491,6 +1661,11 @@ void noteBssid(const uint8_t addr[6]) {
 }
 
 void onConnEvent(const Event &e) {
+  // Before posting JOIN, setup commands may still drain a previous
+  // association's events. Neither that traffic nor another interface
+  // is allowed to complete this attempt.
+  if (e.ifidx != 0 || (gConnecting && !gJoinPosted)) return;
+  if (!gLinkUp && !gConnecting && !gPendingConnectDone) return;
   switch (e.type) {
     case kEvAuth:
     case kEvAssoc:
@@ -1517,13 +1692,18 @@ void onConnEvent(const Event &e) {
       }
       break;
     case kEvPskSup:
+      if (!gPskJoin) break;
       if (e.status == 6) finishConnect(NW_RES_OK);
       else if (e.status == 7) finishConnect(NW_RES_BAD_KEY);
       break;
     case kEvLink:
-      gLinkUp = (e.flags & 1u) != 0;
-      if (gLinkUp) noteBssid(e.addr);
-      else linkLost(static_cast<int>(e.reason));
+      if (e.status == 0 && (e.flags & 1u)) {
+        if (gConnecting || gLinkUp) {
+          gLinkUp = true;
+          noteBssid(e.addr);
+          if (gJoinComplete) finishConnect(NW_RES_OK);
+        }
+      } else linkLost(static_cast<int>(e.reason));
       break;
     case kEvDeauth:
     case kEvDeauthInd:
@@ -1538,7 +1718,12 @@ void onConnEvent(const Event &e) {
 
 bool queueFrame(const uint8_t *frame, unsigned length) {
   if (length < 14 || length > kTxSlotBytes) return false;
-  IOLockLock(gLock);
+  // The IONetworkInterface output callback cannot sleep.
+  if (!IOLockTryLock(gLock)) return false;
+  if (!gReady || gSt.state != NW_STA_UP || gReqDisconnect) {
+    IOLockUnlock(gLock);
+    return false;
+  }
   const bool full = gTxIn - gTxOut >= kTxSlots;
   if (!full) {
     TxSlot &s = gTxQ[gTxIn % kTxSlots];
@@ -1574,19 +1759,13 @@ bool txPump() {
   IOLockUnlock(gLock);
   if (!have || !up) return false;
 
-  if (gFlowState == kFlowClosed) {
+  if (gFlowState == kFlowClosed || gFlowState == kFlowWantCreate) {
     static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     const bool hasBssid = (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0;
     createTxFlowRing(hasBssid ? bssid : bcast);
-    return true;
+    return gFlowState == kFlowCreating;
   }
-  if (gFlowState == kFlowCreating) {
-    if (nowMs() - gFlowReqMs > 3000) {
-      printf("fydetab-wifi: flowring create timed out, retrying\n");
-      gFlowState = kFlowClosed;
-    }
-    return false;
-  }
+  if (gFlowState != kFlowOpen) return false;
 
   bool any = false;
   for (unsigned n = 0; n < 16; ++n) {
@@ -1656,6 +1835,10 @@ void onData(const uint8_t *eth, unsigned length) {
 void doConnect(const uint8_t *ssid, unsigned ssidLen, const uint8_t *bssid, bool hasBssid, const char *pass, unsigned passLen) {
   deleteTxFlowRing();
   const bool psk = passLen != 0;
+  gPskJoin = psk;
+  gLinkUp = gJoinPosted = gJoinComplete = gRefresh = false;
+  gConnecting = true;  // setup errors must also finish the pending request
+  gConnectBegan = nowMs();
   int r = cmdSetInt(kCmdSetInfra, 1);
   if (!r) r = bsscfgSetInt("wpa_auth", psk ? 0x80u : 0u);
   if (!r) r = bsscfgSetInt("auth", 0u);
@@ -1673,6 +1856,8 @@ void doConnect(const uint8_t *ssid, unsigned ssidLen, const uint8_t *bssid, bool
     put16(k + 2, 1u);  // BRCMF_WSEC_PASSPHRASE
     memcpy(k + 4, pass, passLen);
     r = dcmd(kCmdSetWsecPmk, true, k, sizeof(k), nullptr, 0);
+    FydetabWifiWipe(k, sizeof(k));
+    // processMsg() clears the DMA copy as soon as the firmware releases it.
     if (r) {
       printf("fydetab-wifi: WLC_SET_WSEC_PMK failed (%d)\n", r);
       finishConnect(NW_RES_FAILED);
@@ -1690,9 +1875,6 @@ void doConnect(const uint8_t *ssid, unsigned ssidLen, const uint8_t *bssid, bool
   put32(j + 52, 0xffffffffu);
   if (hasBssid) memcpy(j + 56, bssid, 6);
   else memset(j + 56, 0xff, 6);
-  gPskJoin = psk;
-  gConnecting = true;
-  gConnectBegan = nowMs();
   IOLockLock(gLock);
   gSt.state = NW_STA_AUTH;
   gSt.result = 0;
@@ -1700,6 +1882,7 @@ void doConnect(const uint8_t *ssid, unsigned ssidLen, const uint8_t *bssid, bool
   memset(gSt.ssid, 0, sizeof(gSt.ssid));
   memcpy(gSt.ssid, ssid, ssidLen);
   IOLockUnlock(gLock);
+  gJoinPosted = true;
   r = bsscfgSet("join", j, sizeof(j));
   if (r) {
     printf("fydetab-wifi: bsscfg:join failed (%d), falling back to WLC_SET_SSID\n", r);
@@ -1710,7 +1893,7 @@ void doConnect(const uint8_t *ssid, unsigned ssidLen, const uint8_t *bssid, bool
     finishConnect(NW_RES_FAILED);
     return;
   }
-  printf("fydetab-wifi: joining \"%.*s\" (%s)\n", ssidLen, reinterpret_cast<const char *>(ssid), psk ? "WPA2-PSK" : "open");
+  printf("fydetab-wifi: joining (%s)\n", psk ? "WPA2-PSK" : "open");
 }
 
 void refreshStatus(bool log) {
@@ -1785,9 +1968,7 @@ void refreshStatus(bool log) {
   const nw_wifi_status snap = gSt;
   IOLockUnlock(gLock);
   if (log) {
-    printf("fydetab-wifi: connected %02x:%02x:%02x:%02x:%02x:%02x on %u MHz, %d dBm\n",
-           snap.bssid[0], snap.bssid[1], snap.bssid[2], snap.bssid[3], snap.bssid[4], snap.bssid[5],
-           snap.freq_mhz, snap.signal_dbm);
+    printf("fydetab-wifi: associated %u MHz, %d dBm\n", snap.freq_mhz, snap.signal_dbm);
   }
 }
 
@@ -1820,6 +2001,8 @@ bool handleRequests() {
     hasBssid = gReqHasBssid;
     passLen = gReqPassLen;
     memcpy(pass, gReqPass, sizeof(pass));
+    FydetabWifiWipe(gReqPass, sizeof(gReqPass));
+    gReqPassLen = 0;
   }
   IOLockUnlock(gLock);
 
@@ -1827,11 +2010,20 @@ bool handleRequests() {
   if (disconnect || gDisassoc) {
     gDisassoc = false;
     deleteTxFlowRing();
+    const bool hadLink = gLinkUp;
     const int r = dcmd(kCmdDisassoc, true, nullptr, 0, nullptr, 0);
     if (disconnect) {
-      gConnecting = false;
+      // A link-down can arrive even if the command fails. Always drop
+      // the local carrier and queue, but surface unconfirmed failures.
+      const bool confirmed = !r || (hadLink && !gLinkUp);
+      gConnecting = gJoinPosted = gJoinComplete = false;
       gPendingConnectDone = false;
-      setState(NW_STA_IDLE);
+      gLinkUp = gRefresh = false;
+      IOLockLock(gLock);
+      gSt.state = NW_STA_IDLE;
+      gSt.result = confirmed ? NW_RES_OK : NW_RES_FAILED;
+      gTxOut = gTxIn;
+      IOLockUnlock(gLock);
     }
     printf("fydetab-wifi: disassociate %d\n", r);
     any = true;
@@ -1839,6 +2031,7 @@ bool handleRequests() {
   if (connect) {
     gPendingConnectDone = false;
     doConnect(ssid, ssidLen, bssid, hasBssid, pass, passLen);
+    FydetabWifiWipe(pass, sizeof(pass));
     any = true;
   } else if (scan && !gScanActive) {
     gScanFinished = false;
@@ -1846,27 +2039,27 @@ bool handleRequests() {
     const int r = runEscan(ssidLen ? ssid : nullptr, ssidLen);
     if (r) {
       printf("fydetab-wifi: scan request failed (%d)\n", r);
+      IOLockLock(gLock);
+      gSt.result = NW_RES_FAILED;
+      gSt.state = NW_STA_IDLE;
+      IOLockUnlock(gLock);
       if (gEv.scan_done) gEv.scan_done();
     } else {
-      gScanActive = true;
       gScanBegan = nowMs();
     }
     any = true;
   }
   if (gPendingConnectDone) {
-    const int res = gPendingConnectResult;
+    // service() can observe a link-down while querying RSSI. Honor it.
+    if (gPendingConnectResult == NW_RES_OK) refreshStatus(false);
     gPendingConnectDone = false;
-    if (res == NW_RES_OK) {
-      refreshStatus(true);
-      IOLockLock(gLock);
-      gSt.result = NW_RES_OK;
-      gSt.state = NW_STA_UP;
-      IOLockUnlock(gLock);
-    } else {
-      IOLockLock(gLock);
-      gSt.result = res;
-      gSt.state = NW_STA_IDLE;
-      IOLockUnlock(gLock);
+    IOLockLock(gLock);
+    const int res = gReqDisconnect ? NW_RES_FAILED : gPendingConnectResult;
+    gSt.result = res;
+    gSt.state = res == NW_RES_OK ? NW_STA_UP : NW_STA_IDLE;
+    IOLockUnlock(gLock);
+    if (res != NW_RES_OK) {
+      gLinkUp = gRefresh = false;
       gDisassoc = true;
     }
     printf("fydetab-wifi: join %s (result %d)\n", res == NW_RES_OK ? "succeeded" : "failed", res);
@@ -1884,16 +2077,21 @@ bool handleRequests() {
 bool timers() {
   const uint64_t now = nowMs();
   if (gConnecting && now - gConnectBegan > kConnectTimeoutMs) {
-    dumpFwConsole("join-tmo");
     finishConnect(NW_RES_TIMEOUT);
   }
   if (gScanActive && now - gScanBegan > 15000) {
     gScanActive = false;
     gScanFinished = true;
+    IOLockLock(gLock);
+    gSt.result = NW_RES_TIMEOUT;
+    IOLockUnlock(gLock);
   }
   if (gScanFinished) {
     gScanFinished = false;
     gScanActive = false;
+    IOLockLock(gLock);
+    if (gSt.state == NW_STA_SCANNING) gSt.state = NW_STA_IDLE;
+    IOLockUnlock(gLock);
     if (gEv.scan_done) gEv.scan_done();
   }
   return false;
@@ -1910,35 +2108,15 @@ void scanOnce(const char *what) {
     printf("fydetab-wifi: %s failed (%d)\n", what, r);
     return;
   }
-  gScanActive = true;
   const uint64_t began = nowUs();
   unsigned spins = 0;
-  while (!gScanFinished && nowUs() - began < 12000000ull) {
+  while (!gFirmwareHalted && !gScanFinished && nowUs() - began < 12000000ull) {
     if (!service()) idle(spins);
   }
   gScanActive = false;
   gScanFinished = false;
   printf("fydetab-wifi: %s %s in %llu ms (%u records, %u APs)\n", what,
          gBssCount ? "ok" : "empty", static_cast<unsigned long long>((nowUs() - began) / 1000), gScanResults, gBssCount);
-  for (unsigned i = 0; i < gBssCount && i < 24; ++i) {
-    const nw_bss_info &b = gBss[i].info;
-    printf("fydetab-wifi:   %02x:%02x:%02x:%02x:%02x:%02x %u MHz %d dBm \"%.*s\"\n",
-           b.bssid[0], b.bssid[1], b.bssid[2], b.bssid[3], b.bssid[4], b.bssid[5],
-           b.freq_mhz, b.signal_dbm, b.ssid_len, reinterpret_cast<const char *>(b.ssid));
-  }
-}
-
-bool joinFile(uint8_t *ssid, unsigned *ssidLen, char *pass, unsigned *passLen) {
-  if (!kWifiJoinSize) return false;
-  unsigned i = 0, n = 0;
-  while (i < kWifiJoinSize && kWifiJoin[i] != '\n' && kWifiJoin[i] != '\r' && n < 32) ssid[n++] = kWifiJoin[i++];
-  while (i < kWifiJoinSize && (kWifiJoin[i] == '\n' || kWifiJoin[i] == '\r')) i++;
-  *ssidLen = n;
-  n = 0;
-  while (i < kWifiJoinSize && kWifiJoin[i] != '\n' && kWifiJoin[i] != '\r' && n < 64) pass[n++] = static_cast<char>(kWifiJoin[i++]);
-  pass[n] = 0;
-  *passLen = n;
-  return *ssidLen != 0;
 }
 
 void performPcieFlr() {
@@ -1995,6 +2173,8 @@ bool probePcieAndCores() {
          ltssm, (ltssm & 0x1fu) == 0x11u ? "L0" : "down",
          link, (link >> 16) & 15u, (link >> 20) & 63u);
 
+  // ECAM accesses with a down link can fault on this root complex.
+  if ((ltssm & 0x1fu) != 0x11u || !(link & (63u << 20))) return false;
   const uint32_t id = rd32(gCfg, 0);
   if (id != kExpectId) {
     printf("fydetab-wifi: unexpected PCI id %#x (want %#x)\n", id, kExpectId);
@@ -2064,6 +2244,10 @@ bool probePcieAndCores() {
          (unsigned long long)b2Bus, (unsigned long long)b2Cpu,
          (unsigned long long)(bar2Size >> 20), chip, gChipId, gChipRev);
 
+  if (gChipId != 0xaae8 || gChipRev != 2) {
+    printf("fydetab-wifi: unexpected chipset, stopping before firmware upload\n");
+    return false;
+  }
   if (!scanErom()) {
     printf("fydetab-wifi: EROM scan failed\n");
     return false;
@@ -2200,7 +2384,7 @@ bool downloadAndBootFirmware() {
     if (sharedAddr != sharedWritten) break;
   }
   const uint64_t bootMs = (nowUs() - waitStart) / 1000;
-  if (sharedAddr == sharedWritten || sharedAddr < gRamBase || sharedAddr + 96u > gRamBase + gRamSize) {
+  if (sharedAddr == sharedWritten || sharedAddr < gRamBase || uint64_t(sharedAddr) + 96u > gRamBase + gRamSize) {
     const uint32_t cyc0 = bpRead32(gCoreArm->base + kArmCr4CycleCnt);
     IOSleep(10);
     const uint32_t cyc1 = bpRead32(gCoreArm->base + kArmCr4CycleCnt);
@@ -2226,7 +2410,6 @@ bool downloadAndBootFirmware() {
   gSh.tcmAddr = sharedAddr;
   gSh.flags = tcmRead32(sharedAddr + 0);
   gSh.version = static_cast<uint8_t>(gSh.flags & kSharedVerMask);
-  gSh.consBase = tcmRead32(sharedAddr + 20);
   gSh.maxRxBufPost = tcmRead16(sharedAddr + 34);
   if (!gSh.maxRxBufPost) gSh.maxRxBufPost = 255;
   gSh.rxDataOffset = tcmRead32(sharedAddr + 36);
@@ -2238,15 +2421,9 @@ bool downloadAndBootFirmware() {
     gSh.dmaIdxSz = (gSh.flags & kSharedDma2BIdx) ? 2 : 4;
   }
 
-  if (gSh.consBase >= gRamBase && gSh.consBase + 20 <= gRamBase + gRamSize) {
-    gSh.consBuf = tcmRead32(gSh.consBase + 8);
-    gSh.consSize = tcmRead32(gSh.consBase + 12);
-    gSh.consReadIdx = 0;
-  }
   printf("fydetab-wifi: FW booted in %llu ms! shared=%#x ver=%u flags=%#x flags2=%#x dmaIdx=%u maxRx=%u rxOff=%u ringInfo=%#x\n",
          static_cast<unsigned long long>(bootMs), sharedAddr, gSh.version, gSh.flags, gSh.flags2,
          gSh.dmaIdxSz, gSh.maxRxBufPost, gSh.rxDataOffset, gSh.ringInfoAddr);
-  dumpFwConsole("boot");
   return gSh.version >= 5 && gSh.version <= 9 && gSh.ringInfoAddr >= gRamBase && gSh.ringInfoAddr + sizeof(DhiRingInfo) <= gRamBase + gRamSize;
 }
 
@@ -2342,8 +2519,10 @@ bool initMsgBufRings() {
   gTxFlowRing.tcmROff = ri.h2d_r_idx_ptr + 2u * idxStep;
 
   // IOCTL, Event, RX & TX DMA buffers
-  gIoctlReqVirt = dmaCarve(kIoctlBufSize, &gIoctlReqPhys, 64);
-  if (!gIoctlReqVirt) return false;
+  for (unsigned i = 0; i < kNumIoctlReqBufs; ++i) {
+    gIoctlReqVirt[i] = dmaCarve(kIoctlBufSize, &gIoctlReqPhys[i], 64);
+    if (!gIoctlReqVirt[i]) return false;
+  }
   for (unsigned i = 0; i < kNumIoctlRespBufs; ++i) {
     gIoctlRespVirt[i] = dmaCarve(kIoctlBufSize, &gIoctlRespPhys[i], 64);
     if (!gIoctlRespVirt[i]) return false;
@@ -2389,7 +2568,7 @@ bool initMsgBufRings() {
   }
 
   // Post initial IOCTL response, Event, and RX data buffers
-  for (unsigned i = 0; i < kNumIoctlRespBufs; ++i) (void)postIoctlRespBuf(i);
+  for (unsigned i = 0; i < kNumIoctlRespBufs; ++i) if (!postIoctlRespBuf(i)) return false;
   for (unsigned i = 0; i < kNumEventBufs; ++i) (void)postEventBuf(i);
   const unsigned rxToPost = gSh.maxRxBufPost < kNumRxDataBufs ? gSh.maxRxBufPost : kNumRxDataBufs;
   for (unsigned i = 0; i < rxToPost; ++i) (void)postRxDataBuf(i, false);
@@ -2408,7 +2587,6 @@ bool dongleInit() {
   if (r) {
     printf("fydetab-wifi: 'ver' ioctl failed (%d; d2h ctrl w=%u r=%u)\n",
            r, readRingIdx(gRings[2].hostWPtr, gRings[2].tcmWOff), gRings[2].rPtr);
-    dumpFwConsole("ver-fail");
     return false;
   }
   buf[255] = 0;
@@ -2416,10 +2594,11 @@ bool dongleInit() {
   printf("fydetab-wifi: firmware: %s\n", buf);
 
   r = iovarGet("cur_etheraddr", gMac, 6);
-  printf("fydetab-wifi: MAC %02x:%02x:%02x:%02x:%02x:%02x (rc=%d)\n",
-         gMac[0], gMac[1], gMac[2], gMac[3], gMac[4], gMac[5], r);
-
-  uploadClmBlob();
+  if (r || isZeroMac(gMac) || (gMac[0] & 1u)) {
+    printf("fydetab-wifi: no valid station address (rc=%d)\n", r);
+    return false;
+  }
+  if (!uploadClmBlob()) return false;
 
   memset(buf, 0, sizeof(buf));
   if (!iovarGet("clmver", buf, 128)) {
@@ -2440,7 +2619,7 @@ bool dongleInit() {
   static const uint8_t wanted[] = {kEvSetSsid, kEvJoin, kEvAuth, kEvDeauth, kEvDeauthInd, kEvAssoc,
                                    kEvDisassoc, kEvDisassocInd, kEvLink, kEvRoam, kEvPskSup, kEvIf, kEvEscanResult};
   for (uint8_t code : wanted) mask[code / 8] |= static_cast<uint8_t>(1u << (code % 8));
-  (void)iovarSet("event_msgs", mask, sizeof(mask));
+  if (iovarSet("event_msgs", mask, sizeof(mask))) return false;
 
   (void)cmdSetInt(kCmdSetScanChannelTime, 40);
   (void)cmdSetInt(kCmdSetScanUnassocTime, 40);
@@ -2448,53 +2627,63 @@ bool dongleInit() {
   const int apRc = cmdSetInt(kCmdSetAp, 0);
   const int upRc = dcmd(kCmdUp, true, nullptr, 0, nullptr, 0);
   printf("fydetab-wifi: infra=%d ap=%d WLC_UP=%d\n", infraRc, apRc, upRc);
-  dumpFwConsole("up");
-  return upRc == 0;
+  return !infraRc && !apRc && !upRc;
 }
 
-void startNet() {
-  void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-  if (!handle) {
-    printf("fydetab-wifi: preModLoad failed\n");
-    return;
-  }
-  fydetab_wifi_net_static_init();
-  const int r = OSMetaClass::postModLoad(handle);
-  if (r) {
-    printf("fydetab-wifi: postModLoad failed (%d)\n", r);
-    return;
-  }
-  fydetab_wifi_net_start(gMac);
+// All link notifications originate on the firmware thread, outside gLock.
+void publishStatus() {
+  static unsigned lastState = ~0u, lastResult = ~0u, lastCount = ~0u;
+  IOLockLock(gLock);
+  const unsigned state = gSt.state, result = gSt.result;
+  const unsigned count = state == NW_STA_SCANNING ? 0 : gBssCount;
+  IOLockUnlock(gLock);
+  if (state == lastState && result == lastResult && count == lastCount) return;
+  const bool linkChanged = (lastState == NW_STA_UP) != (state == NW_STA_UP);
+  const bool firstReport = lastState == ~0u;
+  lastState = state;
+  lastResult = result;
+  lastCount = count;
+  fydetab_eth_wifi_status(state, result, count);
+  if (firstReport || linkChanged) fydetab_eth_stats();
 }
 
 void stationMain() {
   if (!dongleInit()) return;
-  gReady = true;
-  setState(NW_STA_IDLE);
+  scanOnce("boot scan");
+  if (gLevel == 3 || gFirmwareHalted) return;
+  // en0 is created before the stack attaches. Keep its link down until
+  // ifnet and the firmware agree on the unicast source address.
+  const uint64_t began = nowMs();
+  while (!fydetab_eth_sync_mac(gMac)) {
+    if (nowMs() - began > 90000 || gFirmwareHalted) {
+      printf("fydetab-wifi: en0 MAC sync failed, keeping carrier down\n");
+      return;
+    }
+    service();
+    IOSleep(100);
+  }
+  gEv.rx = fydetab_eth_rx_frame;
   IOLockLock(gLock);
   memcpy(gSt.mac, gMac, 6);
+  gSt.state = NW_STA_IDLE;
+  gReady = true;
   IOLockUnlock(gLock);
-
-  // Initial scan verifies 2.4/5 GHz RF immediately in FYDELOG2 and pre-warms BSS cache for wifid.
-  scanOnce("boot scan");
-  if (gLevel == 3) return;
-
-  uint8_t ssid[32];
-  char pass[65];
-  unsigned ssidLen = 0, passLen = 0;
-  unsigned useFile = 1;
-  PE_parse_boot_argn("fydetab-wifi-join", &useFile, sizeof(useFile));
-  const bool haveJoin = (gLevel >= 4) && (useFile == 1) && joinFile(ssid, &ssidLen, pass, &passLen);
-
-  if (gLevel >= 5) startNet();
-
-  uint64_t lastAlive = nowMs(), lastTry = 0, lastRssi = nowMs();
-  unsigned tries = 0, spins = 0;
-  for (;;) {
+  printf("fydetab-wifi: AP6275P station ready on existing Ethernet interface\n");
+  uint64_t lastAlive = nowMs(), lastRssi = nowMs();
+  unsigned spins = 0;
+  while (!gFirmwareHalted) {
     bool busy = service();
-    busy |= txPump();
-    busy |= handleRequests();
+    if (gFirmwareHalted) break;
+    advanceTxFlow();
+    if (gFlowState == kFlowBlocked) break;
+    // Hold a new join until DELETE and every posted TX have completed.
+    // Link-down drops software-queued frames independently of the DMA pool.
+    if (!retiringTxFlow()) busy |= handleRequests();
+    if (gFirmwareHalted || gFlowState == kFlowBlocked) break;
     busy |= timers();
+    busy |= txPump();
+    if (gFlowState == kFlowBlocked) break;
+    publishStatus();
 
     const uint64_t now = nowMs();
     if (now - lastRssi > 15000 && !gConnecting) {
@@ -2504,17 +2693,8 @@ void stationMain() {
       IOLockUnlock(gLock);
       if (up) refreshRssiQuiet();
     }
-    if (haveJoin && !gUserControl && now - lastTry > 30000 && !gConnecting) {
-      IOLockLock(gLock);
-      const bool up = gSt.state == NW_STA_UP;
-      IOLockUnlock(gLock);
-      if (!up && tries < 6) {
-        lastTry = now;
-        tries++;
-        doConnect(ssid, ssidLen, nullptr, false, pass, passLen);
-      }
-    }
     if (busy) spins = 0;
+    else if (!gConnecting && !gLinkUp && !gScanActive && !retiringTxFlow()) IOSleep(25);
     else idle(spins);
 
     if (now - lastAlive > 60000) {
@@ -2523,20 +2703,24 @@ void stationMain() {
              gLinkUp ? "up" : "down", static_cast<unsigned>(gFlowState),
              gStatIoctls, gStatEvents, gStatRxData, gRxDelivered,
              gStatTxPost, gStatTxCmplt, gTxFailed);
+      fydetab_eth_stats();
     }
   }
 }
 
-void workerMain(void *, wait_result_t) {
-  if (!probePcieAndCores() || gLevel < 2) {
-    thread_terminate(current_thread());
-    return;
-  }
-  if (!downloadAndBootFirmware() || gLevel < 3) {
-    thread_terminate(current_thread());
-    return;
-  }
-  if (initMsgBufRings()) stationMain();
+void wifiStationThread(void *, wait_result_t) {
+  if (probePcieAndCores() && gLevel >= 2 && downloadAndBootFirmware() &&
+      gLevel >= 3 && initMsgBufRings()) stationMain();
+  for (unsigned i = 0; i < kNumIoctlReqBufs; ++i) wipeIoctlSlot(i);
+  IOLockLock(gLock);
+  gReady = false;
+  gSt.state = NW_STA_OFF;
+  gSt.result = gLevel >= 5 ? NW_RES_FAILED : NW_RES_OK;
+  FydetabWifiWipe(gReqPass, sizeof(gReqPass));
+  gReqPassLen = 0;
+  gTxOut = gTxIn;
+  IOLockUnlock(gLock);
+  publishStatus();
   thread_terminate(current_thread());
 }
 
@@ -2544,7 +2728,7 @@ bool gStarted;
 
 }  // namespace
 
-// ---- nw_abi.h station interface for WifiNet.cpp ----
+// ---- nw_abi.h station interface for IONetworkingFamily ----
 extern "C" {
 
 void nw_wifi_set_events(const struct nw_wifi_events *ev) {
@@ -2553,8 +2737,15 @@ void nw_wifi_set_events(const struct nw_wifi_events *ev) {
 }
 
 int nw_wifi_scan(const uint8_t *ssid, size_t len) {
-  if (!gReady || !gLock || len > 32) return -1;
+  if (!gLock || len > 32 || (!ssid && len)) return -1;
   IOLockLock(gLock);
+  if (!gReady || gSt.state != NW_STA_IDLE || gReqDisconnect) {
+    IOLockUnlock(gLock);
+    return -1;
+  }
+  gSt.state = NW_STA_SCANNING;
+  gSt.result = NW_RES_OK;
+  gBssCount = 0;
   gReqSsidLen = ssid ? static_cast<unsigned>(len) : 0;
   memset(gReqSsid, 0, sizeof(gReqSsid));
   if (ssid && len) memcpy(gReqSsid, ssid, len);
@@ -2586,9 +2777,15 @@ int nw_wifi_bss_get(int i, struct nw_bss_info *out) {
 }
 
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen) {
-  if (!gReady || !gLock || !ssid || len == 0 || len > 32 || plen > 64 || (pass && plen && plen < 8)) return -1;
+  if (!gLock || !ssid || len == 0 || len > 32 || plen > 63 || (plen && (!pass || plen < 8))) return -1;
   IOLockLock(gLock);
-  gUserControl = true;
+  if (!gReady || gSt.state != NW_STA_IDLE || gReqDisconnect) {
+    IOLockUnlock(gLock);
+    return -1;
+  }
+  gSt.state = NW_STA_AUTH;
+  gSt.result = NW_RES_OK;
+  memset(gSt.bssid, 0, sizeof(gSt.bssid));
   gReqSsidLen = static_cast<unsigned>(len);
   memset(gReqSsid, 0, sizeof(gReqSsid));
   memcpy(gReqSsid, ssid, len);
@@ -2605,13 +2802,18 @@ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const
 void nw_wifi_disconnect(void) {
   if (!gLock) return;
   IOLockLock(gLock);
-  gUserControl = true;
-  gReqDisconnect = true;
+  if (gReady && gSt.state != NW_STA_SCANNING) {
+    gReqConnect = false;
+    gReqDisconnect = true;
+    FydetabWifiWipe(gReqPass, sizeof(gReqPass));
+    gReqPassLen = 0;
+    gTxOut = gTxIn;
+  }
   IOLockUnlock(gLock);
 }
 
 int nw_wifi_tx(const uint8_t *eth, size_t len) {
-  if (!gReady || !gLock || !eth || len < 14 || len > kTxSlotBytes) return -1;
+  if (!gLock || !eth || len < 14 || len > kTxSlotBytes) return -1;
   return queueFrame(eth, static_cast<unsigned>(len)) ? 0 : -2;
 }
 
@@ -2622,8 +2824,6 @@ void nw_wifi_status_get(struct nw_wifi_status *st) {
   IOLockLock(gLock);
   *st = gSt;
   IOLockUnlock(gLock);
-  if (!gReady) st->state = NW_STA_OFF;
-  else if (st->state == NW_STA_IDLE && gScanActive) st->state = NW_STA_SCANNING;
 }
 
 void nw_wifi_tx_reasons(char *text, int size) {
@@ -2637,18 +2837,24 @@ void fydetab_wifi_start(void) {
   gStarted = true;
   unsigned level = 5;
   PE_parse_boot_argn("fydetab-wifi", &level, sizeof(level));
-  if (level == 0) {
-    printf("fydetab-wifi: disabled by fydetab-wifi=0\n");
+  if (level == 0 || level > 5 || level == 4) {
+    printf("fydetab-wifi: disabled or unsupported boot setting\n");
     return;
   }
   gLevel = level;
   gLock = IOLockAlloc();
+  if (!gLock) {
+    printf("fydetab-wifi: lock allocation failed\n");
+    fydetab_eth_wifi_status(NW_STA_OFF, NW_RES_FAILED, 0);
+    return;
+  }
   thread_t t = nullptr;
-  if (kernel_thread_start(workerMain, nullptr, &t) == KERN_SUCCESS && t) {
+  if (kernel_thread_start(wifiStationThread, nullptr, &t) == KERN_SUCCESS && t) {
     thread_set_thread_name(t, "fydetab-wifi");
     thread_deallocate(t);
   } else {
     printf("fydetab-wifi: failed to start worker thread\n");
+    fydetab_eth_wifi_status(NW_STA_OFF, NW_RES_FAILED, 0);
   }
 }
 

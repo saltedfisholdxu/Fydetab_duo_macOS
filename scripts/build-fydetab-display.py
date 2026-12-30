@@ -800,6 +800,14 @@ cxx(eth_src, eth_o, extra=(
 ))
 objs.append(stage_late(eth_o, "FydetabEthernet.cpp"))
 
+# The radio uses the existing en0 controller and never registers a second interface.
+subprocess.run([sys.executable, str(DEVICE / "scripts/build-macos-wifi.py"),
+                "--out", str(FP / "wifi_fw.inc")], check=True)
+wifi_o = FP / "FydetabWifi.o"
+cxx(DEVICE / "package/FydetabWifi/FydetabWifi.cpp", wifi_o,
+    extra=("-I", str(FP), "-idirafter", str(sdk_kern_hdrs), "-Wno-error=deprecated-declarations"))
+objs.append(wifi_o)
+
 efamily = tuple(f"{len(c)}{c}" for c in ("IONetworkController", "IOEthernetController", "IONetworkMedium", "IONetworkInterface", "IOEthernetInterface"))
 is_family = lambda nm: any(c in nm for c in efamily)
 ebind = {nm: va for nm, va in net_syms.items() if is_family(nm)}
