@@ -35,6 +35,10 @@ extern "C" volatile uint32_t evb10_vop_fence_stats[6] __attribute__((weak_import
 extern "C" bool fydetab_vop_dpu_backend_init(void) __attribute__((weak_import));
 extern "C" void fydetab_vop_note_swap(const void *request) __attribute__((weak_import));
 
+extern "C" bool fydetab_vop_console_requested(void);
+extern "C" volatile uint32_t native_legacy_panel_off;
+extern "C" volatile uint32_t native_touch_hid_reports, native_usb_mouse_seq;
+
 // Board probes & drivers linked into kernel.macho
 extern "C" {
 void fydetab_software_aes_probe(void);
@@ -45,6 +49,7 @@ void pipa_swpac_probe(void);
 void fydetab_source_storage_probe(void);
 void fydetab_ethernet_probe(void);
 void fydetab_power_start(void) __attribute__((weak_import));
+void fydetab_bluetooth_start(void);
 void mali_start(void);
 void fydetab_audio_start(void) __attribute__((weak_import));
 void rk3588_dvfs_start(void) __attribute__((weak_import));
@@ -319,6 +324,17 @@ static void fydetabHeartbeatThread(void *, wait_result_t) {
                static_cast<unsigned>(boLive),
                static_cast<unsigned long long>(boMib),
                static_cast<unsigned long long>(klogBytes));
+        // A flat retirement counter cannot identify a blanked panel or lack of
+        // input. Duplicate only uptime so a missing/torn sample stays unknown.
+        // No register reads, keyboard events, coordinates or device identifiers.
+        if (keep) {
+            printf("[fydetab +%llus] view(console=%u blank=%u pm=%u/%u touch=%u mouse=%u)\n",
+                   static_cast<unsigned long long>(secs),
+                   fydetab_vop_console_requested() ? 1u : 0u,
+                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE),
+                   native_legacy_pm_ordinal, native_legacy_pm_callbacks,
+                   native_touch_hid_reports, native_usb_mouse_seq);
+        }
     }
 }
 
@@ -388,11 +404,13 @@ void native_legacy_display_late_probe(void) {
     pipa_swpac_probe();
     fydetab_source_storage_probe();
 
+    printf("fydetab: macOS b19.8 halt-policy=after-drain\n");
     unsigned eth = 1;
     PE_parse_boot_argn("fydetab-eth", &eth, sizeof(eth));
     if (eth) fydetab_ethernet_probe();
 
     if (&fydetab_power_start) fydetab_power_start();
+    fydetab_bluetooth_start();
     // Initialize RK3588 VOP2 IOMMU (4 MiB contiguous page tables) BEFORE Mali's 1280 MiB pool
     // so VOP2 zero-copy direct scanout always secures unfragmented contiguous tables cleanly.
     if (&fydetab_vop_dpu_backend_init) (void)fydetab_vop_dpu_backend_init();

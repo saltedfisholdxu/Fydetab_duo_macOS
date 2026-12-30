@@ -40,6 +40,8 @@ volatile uint32_t native_usb_kbd_head = 0;
 volatile uint32_t native_usb_kbd_tail = 0;
 volatile uint8_t native_usb_kbd_ring[fydetabusb::kKbdRingCap][8] = {};
 volatile uint32_t native_usb_kbd_drops = 0;
+extern volatile uint32_t fydetab_kbd_hid_ok __attribute__((weak_import));
+extern volatile uint32_t fydetab_kbd_hid_errors __attribute__((weak_import));
 volatile uint32_t native_usb_mouse_seq = 0;
 volatile uint8_t native_usb_mouse[4] = {};
 volatile int32_t native_usb_mouse_dx = 0;
@@ -1073,8 +1075,11 @@ void usbThread(void *, wait_result_t) {
     const uint64_t now = nowUs();
     if (now - last > 30000000) {
       if (gHost1.enumerated || gHost0.enumerated)
-        printf("fydetab-usb: alive reports=%u errors=%u kbd_seq=%u mouse_seq=%u\n",
-               gPollReports, gPollErrors, native_usb_kbd_seq, native_usb_mouse_seq);
+        printf("fydetab-usb: alive reports=%u errors=%u kbd_seq=%u mouse_seq=%u kbd_drop=%u hid_ok=%u hid_err=%u\n",
+               gPollReports, gPollErrors, native_usb_kbd_seq, native_usb_mouse_seq,
+               __atomic_load_n(&native_usb_kbd_drops, __ATOMIC_RELAXED),
+               &fydetab_kbd_hid_ok ? __atomic_load_n(&fydetab_kbd_hid_ok, __ATOMIC_RELAXED) : 0u,
+               &fydetab_kbd_hid_errors ? __atomic_load_n(&fydetab_kbd_hid_errors, __ATOMIC_RELAXED) : 0u);
       gPollFrames = gPollReports = 0;
       last = now;
     }

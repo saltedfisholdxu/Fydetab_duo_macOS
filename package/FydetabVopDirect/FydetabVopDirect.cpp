@@ -266,7 +266,7 @@ extern "C" void evb10_vop_direct_flip(uint32_t iova, uint32_t stride) {
 		vopSavedGuiIova = iova;
 		vopSavedGuiStride = stride;
 	}
-	if (vopConsoleView) {
+	if (__atomic_load_n(&vopConsoleView, __ATOMIC_RELAXED)) {
 		vopFlipIova = iova;
 		vopFlipStride = stride;
 		vopFlipSameIova = false;
@@ -287,7 +287,7 @@ extern "C" void evb10_vop_direct_flip(uint32_t iova, uint32_t stride) {
 }
 
 extern "C" bool evb10_vop_direct_latched(void) {
-	if (vopConsoleView) {
+	if (__atomic_load_n(&vopConsoleView, __ATOMIC_RELAXED)) {
 		vopShownStride = vopFlipStride;
 		vopShownIova = vopFlipIova;
 		vopFlipSameIova = false;
@@ -318,10 +318,16 @@ extern "C" bool evb10_vop_direct_latched(void) {
 	return latched;
 }
 
+// Sample the software console override only. Do not touch VOP registers here:
+// flips can be virtually retired while the boot console is selected.
+extern "C" bool fydetab_vop_console_requested(void) {
+    return __atomic_load_n(&vopConsoleView, __ATOMIC_RELAXED);
+}
+
 extern "C" void fydetab_vop_console_toggle(void) {
 	if (!vopDirectReady || !vopConsoleToggleAllowed) return;
-	const bool show = !vopConsoleView;
-	vopConsoleView = show;
+	const bool show = !__atomic_load_n(&vopConsoleView, __ATOMIC_RELAXED);
+	__atomic_store_n(&vopConsoleView, show, __ATOMIC_RELAXED);
 	__asm__ volatile("dmb ish" ::: "memory");
 	uint32_t targetIova = 0, targetStride = 0;
 	if (show) {
@@ -348,7 +354,7 @@ extern "C" void fydetab_vop_panic_show_console(void) {
 	uint32_t targetIova = 0, targetStride = 0;
 	evb10_vop_direct_boot(&targetIova, &targetStride);
 	if (!targetIova || !targetStride) return;
-	vopConsoleView = true;
+	__atomic_store_n(&vopConsoleView, true, __ATOMIC_RELAXED);
 	vopWrite(vopWinMst, targetIova);
 	vopWrite(vopWinVir, targetStride / 4);
 	__asm__ volatile("dsb sy" ::: "memory");

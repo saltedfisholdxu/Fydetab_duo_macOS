@@ -10,10 +10,12 @@
 //       Report 3: 10-finger Digitizer  <- Himax HX83121A multi-touch contacts
 #include "OriginalHidDeviceMacABI.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -180,10 +182,36 @@ bool nativeTouchRequested(void) {
     return nativeInputMode() >= 2;
 }
 
+bool pointerFlipYRequested(void) {
+    unsigned flipY = 0;
+    return PE_parse_boot_argn("fydetab-touch-flipy", &flipY, sizeof(flipY)) ? (flipY != 0) : false;
+}
+
 uint16_t scaleCoord(int value, int maxVal) {
-    if (value <= 0) return 0;
-    if (value >= maxVal) return 32767;
-    return static_cast<uint16_t>((static_cast<uint64_t>(value) * 32767ull) / static_cast<uint64_t>(maxVal));
+    if (maxVal <= 1 || value <= 0) return 0;
+    const int limit = maxVal - 1;
+    if (value >= limit) return 32767;
+    return static_cast<uint16_t>((static_cast<uint64_t>(value) * 32767ull) / static_cast<uint64_t>(limit));
+}
+
+// Deterministic RFC 4122 v5 UUID matching NativeLegacyDisplay::containerID() (FNV-1a of
+// /chosen/unique-chip-id + "builtin-display-container") so WindowServer's
+// WSHIDDisplayEventListener binds kRoleTouchScreen to the framebuffer's IOMFBUUID.
+void formatDisplayContainerUUID(uint64_t seed, char out[37]) {
+    static const char label[] = "builtin-display-container";
+    uint8_t u[16];
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < 8; ++i) h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
+    for (unsigned half = 0; half < 2; ++half) {
+        for (const char *c = label; *c; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 0x100000001b3ull;
+        h = (h ^ half) * 0x100000001b3ull;
+        for (unsigned i = 0; i < 8; ++i) u[half * 8 + i] = static_cast<uint8_t>(h >> (8 * i));
+    }
+    u[6] = static_cast<uint8_t>((u[6] & 0x0fu) | 0x50u);
+    u[8] = static_cast<uint8_t>((u[8] & 0x3fu) | 0x80u);
+    snprintf(out, 37, "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+             u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
 }
 
 }  // namespace
@@ -203,7 +231,7 @@ class FydetabMacHidInput : public IOHIDDevice {
 
     uint32_t lastTouchSeq = 0;
     bool wasDown = false;
-    bool invertPointerY = true;
+    bool invertPointerY = false;
     uint16_t lastX = 0, lastY = 0;
 
     uint32_t lastKbdSeq = 0;
@@ -225,11 +253,12 @@ class FydetabMacHidInput : public IOHIDDevice {
     }
 
     IOReturn sendPointerReport(uint8_t buttons, uint16_t x, uint16_t y) {
+        const uint16_t cx = x > 32767u ? 32767u : x;
         const uint16_t cy = y > 32767u ? 32767u : y;
         const uint16_t oy = invertPointerY ? static_cast<uint16_t>(32767u - cy) : cy;
         const unsigned char report[6] = {
             3, buttons,
-            static_cast<unsigned char>(x & 0xffu), static_cast<unsigned char>((x >> 8) & 0xffu),
+            static_cast<unsigned char>(cx & 0xffu), static_cast<unsigned char>((cx >> 8) & 0xffu),
             static_cast<unsigned char>(oy & 0xffu), static_cast<unsigned char>((oy >> 8) & 0xffu),
         };
         return sendBytes(report, sizeof(report));
@@ -244,54 +273,86 @@ class FydetabMacHidInput : public IOHIDDevice {
     }
 
     void sendTouchScreen(unsigned count, const int *ids, const int *xs, const int *ys) {
-        unsigned char report[1 + kTouchFingers * 6 + 1];
-        memset(report, 0, sizeof(report));
-        report[0] = 3;
-        unsigned slot = 0;
-        for (unsigned i = 0; i < count && slot < kTouchFingers; ++i) {
-            const uint16_t sx = scaleCoord(xs[i], kPanelWidth);
-            const uint16_t sy = scaleCoord(ys[i], kPanelHeight);
-            const unsigned off = 1 + slot * 6;
-            report[off + 0] = 0x03;  // Tip Switch + Confidence
-            report[off + 1] = static_cast<unsigned char>(ids[i] & 0xff);
-            report[off + 2] = static_cast<unsigned char>(sx & 0xffu);
-            report[off + 3] = static_cast<unsigned char>((sx >> 8) & 0xffu);
-            report[off + 4] = static_cast<unsigned char>(sy & 0xffu);
-            report[off + 5] = static_cast<unsigned char>((sy >> 8) & 0xffu);
-            ++slot;
+        const unsigned activeCount = count > kTouchFingers ? kTouchFingers : count;
+        uint16_t activeX[kTouchFingers] = {}, activeY[kTouchFingers] = {};
+        for (unsigned i = 0; i < activeCount; ++i) {
+            activeX[i] = scaleCoord(xs[i], kPanelWidth);
+            activeY[i] = scaleCoord(ys[i], kPanelHeight);
         }
-        // Emit lift frames for previously down contacts that disappeared.
-        for (unsigned p = 0; p < kTouchFingers && slot < kTouchFingers; ++p) {
+        int liftIds[kTouchFingers];
+        uint16_t liftX[kTouchFingers] = {}, liftY[kTouchFingers] = {};
+        unsigned liftCount = 0;
+        for (unsigned p = 0; p < kTouchFingers; ++p) {
             if (prevIds[p] < 0) continue;
             bool stillDown = false;
-            for (unsigned i = 0; i < count; ++i) {
+            for (unsigned i = 0; i < activeCount; ++i) {
                 if (ids[i] == prevIds[p]) { stillDown = true; break; }
             }
             if (!stillDown) {
-                const unsigned off = 1 + slot * 6;
-                report[off + 0] = 0x02;  // Confidence=1, Tip=0 (lift)
-                report[off + 1] = static_cast<unsigned char>(prevIds[p] & 0xff);
-                report[off + 2] = static_cast<unsigned char>(prevX[p] & 0xffu);
-                report[off + 3] = static_cast<unsigned char>((prevX[p] >> 8) & 0xffu);
-                report[off + 4] = static_cast<unsigned char>(prevY[p] & 0xffu);
-                report[off + 5] = static_cast<unsigned char>((prevY[p] >> 8) & 0xffu);
-                ++slot;
+                liftIds[liftCount] = prevIds[p];
+                liftX[liftCount] = prevX[p];
+                liftY[liftCount] = prevY[p];
+                ++liftCount;
             }
         }
         for (unsigned p = 0; p < kTouchFingers; ++p) {
-            if (p < count) {
+            if (p < activeCount) {
                 prevIds[p] = ids[p];
-                prevX[p] = scaleCoord(xs[p], kPanelWidth);
-                prevY[p] = scaleCoord(ys[p], kPanelHeight);
+                prevX[p] = activeX[p];
+                prevY[p] = activeY[p];
             } else {
                 prevIds[p] = -1;
             }
         }
-        if (!slot) return;
-        report[1 + kTouchFingers * 6] = static_cast<unsigned char>(slot);
-        const IOReturn rc = sendBytes(report, sizeof(report));
-        native_hid_input_observed(6, rc);
-        native_touch_hid_reports = native_touch_hid_reports + 1;
+        if (!activeCount && !liftCount) return;
+
+        auto packContact = [](unsigned char *report, unsigned slot, uint8_t flags, int id, uint16_t sx, uint16_t sy) {
+            const unsigned off = 1 + slot * 6;
+            report[off + 0] = flags;
+            report[off + 1] = static_cast<unsigned char>(id & 0xff);
+            report[off + 2] = static_cast<unsigned char>(sx & 0xffu);
+            report[off + 3] = static_cast<unsigned char>((sx >> 8) & 0xffu);
+            report[off + 4] = static_cast<unsigned char>(sy & 0xffu);
+            report[off + 5] = static_cast<unsigned char>((sy >> 8) & 0xffu);
+        };
+        auto emitReport = [&](const unsigned char *report, size_t len) {
+            const IOReturn rc = sendBytes(report, len);
+            native_hid_input_observed(6, rc);
+            native_touch_hid_reports = native_touch_hid_reports + 1;
+        };
+
+        unsigned char report[1 + kTouchFingers * 6 + 1];
+        if (activeCount + liftCount <= kTouchFingers) {
+            memset(report, 0, sizeof(report));
+            report[0] = 3;
+            unsigned slot = 0;
+            for (unsigned i = 0; i < activeCount; ++i) {
+                packContact(report, slot++, 0x03, ids[i], activeX[i], activeY[i]);  // Tip Switch + Confidence
+            }
+            for (unsigned k = 0; k < liftCount; ++k) {
+                packContact(report, slot++, 0x02, liftIds[k], liftX[k], liftY[k]);  // Confidence=1, Tip=0 (lift)
+            }
+            report[1 + kTouchFingers * 6] = static_cast<unsigned char>(slot);
+            emitReport(report, sizeof(report));
+        } else {
+            // Full-10-finger simultaneous lift + touchdown exceeds one 10-slot report:
+            // emit all lifts first so no disappeared contact can stick down, then emit active contacts.
+            memset(report, 0, sizeof(report));
+            report[0] = 3;
+            for (unsigned k = 0; k < liftCount; ++k) {
+                packContact(report, k, 0x02, liftIds[k], liftX[k], liftY[k]);
+            }
+            report[1 + kTouchFingers * 6] = static_cast<unsigned char>(liftCount);
+            emitReport(report, sizeof(report));
+
+            memset(report, 0, sizeof(report));
+            report[0] = 3;
+            for (unsigned i = 0; i < activeCount; ++i) {
+                packContact(report, i, 0x03, ids[i], activeX[i], activeY[i]);
+            }
+            report[1 + kTouchFingers * 6] = static_cast<unsigned char>(activeCount);
+            emitReport(report, sizeof(report));
+        }
     }
 
     void handleTouchFrame() {
@@ -469,6 +530,19 @@ class FydetabMacHidInput : public IOHIDDevice {
         return kIOReturnSuccess;
     }
 
+    void publishDisplayContainerID() {
+        uint64_t seed = 0;
+        if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+            if (id && id->getLength() >= sizeof(seed)) memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+            chosen->release();
+        }
+        char text[37];
+        formatDisplayContainerUUID(seed, text);
+        setProperty("kUSBContainerID", text);
+        setProperty("displayUUID", text);
+    }
+
 public:
     void setRole(FydetabHidRole r) { role = r; }
 
@@ -502,12 +576,14 @@ public:
         if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue)) return false;
         setProperty("Built-In", kOSBooleanTrue);
         if (role != kRoleMouse) setProperty("DisplayIntegrated", kOSBooleanTrue);
-        if (role == kRoleTouchScreen) setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+        if (role == kRoleTouchScreen) {
+            setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+            publishDisplayContainerID();
+        }
         if (!IOHIDDevice::start(provider)) return false;
         registerService();
 
-        unsigned flipY = 1;
-        if (PE_parse_boot_argn("fydetab-touch-flipy", &flipY, sizeof(flipY))) invertPointerY = (flipY != 0);
+        invertPointerY = pointerFlipYRequested();
         // Fydetab Duo 1600x2560 portrait panel sits 90 deg CCW above the magnetic folio keyboard,
         // so default mouseRot=90 aligns touchpad X/Y with the physical screen (override via fydetab-mouse-rot=0|90|180|270).
         unsigned mrot = 90u;

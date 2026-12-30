@@ -24,9 +24,15 @@ volatile uint32_t native_hid_class_sizes[5] = {};
 volatile int native_hid_input_meta_status = -1;
 volatile uint64_t native_hid_input_object = 0;
 volatile uint32_t native_hid_input_events[8] = {};
+// Aggregate Report 1 delivery only. Do not retain key usages or modifiers.
+volatile uint32_t fydetab_kbd_hid_ok = 0, fydetab_kbd_hid_errors = 0;
 volatile int native_hid_input_results[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 
 void native_hid_input_observed(unsigned event, int result) {
+    if (event == 3) {
+        volatile uint32_t *counter = result == kIOReturnSuccess ? &fydetab_kbd_hid_ok : &fydetab_kbd_hid_errors;
+        __atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED);
+    }
     if (event < 8) {
         native_hid_input_events[event] = native_hid_input_events[event] + 1;
         native_hid_input_results[event] = result;

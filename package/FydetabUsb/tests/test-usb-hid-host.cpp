@@ -99,24 +99,42 @@ int main() {
   assert(popped == kMouseRingCap);
   assert(lastTwo[0] == 1 && lastTwo[1] == 0);
 
-  // 4. Verify 90-deg touchpad rotation (portrait 1600x2560 panel mounted 90 deg CCW above folio keyboard).
-  int8_t rx = 0, ry = 0;
-  // Physical right on touchpad (+10, 0) -> panel +Y (0, +10)
-  rotateMouseDelta(90, 10, 0, &rx, &ry);
-  assert(rx == 0 && ry == 10);
-  // Physical down on touchpad (0, +10) -> panel -X (-10, 0)
-  rotateMouseDelta(90, 0, 10, &rx, &ry);
-  assert(rx == -10 && ry == 0);
-  // Physical up on touchpad (0, -128) -> saturated +127 without int8 overflow
-  rotateMouseDelta(90, 0, -128, &rx, &ry);
-  assert(rx == 127 && ry == 0);
-  // 0, 180, 270 modes
-  rotateMouseDelta(0, 5, -7, &rx, &ry);
-  assert(rx == 5 && ry == -7);
-  rotateMouseDelta(180, 5, -7, &rx, &ry);
-  assert(rx == -5 && ry == 7);
-  rotateMouseDelta(270, 10, 3, &rx, &ry);
-  assert(rx == 3 && ry == -10);
+  // 4. Verify touchpad rotation tables for both portrait (mouseRot=90, display-rotation=0)
+  //    and landscape 90-deg CW (mouseRot=0, 2560x1600), aligned with VOP2 & Himax touch axes.
+  //    Docked landscape physical axes:
+  //      - Portrait display-rotation=0: +X_disp = Phys-UP, +Y_disp = Phys-RIGHT  => mouseRot=90
+  //      - Landscape 90-deg CW (2560x1600): +X_land = Phys-RIGHT, +Y_land = Phys-DOWN => mouseRot=0
+  struct RotCase {
+    int rot;
+    int8_t inDx, inDy;
+    int8_t expDx, expDy;
+  };
+  const RotCase rotTable[] = {
+    // mouseRot=90 (portrait 1600x2560, +X_disp=Phys-UP, +Y_disp=Phys-RIGHT)
+    {90,  +10,    0,    0,  +10},  // Phys-RIGHT -> +Y_disp
+    {90,  -10,    0,    0,  -10},  // Phys-LEFT  -> -Y_disp
+    {90,    0,  +10,  -10,    0},  // Phys-DOWN  -> -X_disp
+    {90,    0,  -10,  +10,    0},  // Phys-UP    -> +X_disp
+    {90,   +6,   -4,   +4,   +6},  // Phys-UP-RIGHT diagonal
+    {90,    0, -128, +127,    0},  // int8 -128 saturation -> +127 without overflow
+    // mouseRot=0 (landscape 90-deg CW 2560x1600, +X_land=Phys-RIGHT, +Y_land=Phys-DOWN)
+    { 0,  +10,    0,  +10,    0},  // Phys-RIGHT -> +X_land
+    { 0,  -10,    0,  -10,    0},  // Phys-LEFT  -> -X_land
+    { 0,    0,  +10,    0,  +10},  // Phys-DOWN  -> +Y_land
+    { 0,    0,  -10,    0,  -10},  // Phys-UP    -> -Y_land
+    { 0,   +5,   -7,   +5,   -7},  // Diagonal passthrough
+    { 0, -128, -128, -128, -128},  // Unrotated identity preserves bounds
+    // 180 & 270 modes + saturation
+    {180,  +5,   -7,   -5,   +7},
+    {180, -128, -128, +127, +127},
+    {270, +10,   +3,   +3,  -10},
+    {270, -128,   0,    0, +127},
+  };
+  for (const auto &tc : rotTable) {
+    int8_t rx = 0, ry = 0;
+    rotateMouseDelta(tc.rot, tc.inDx, tc.inDy, &rx, &ry);
+    assert(rx == tc.expDx && ry == tc.expDy);
+  }
 
   // 5. Verify 64-slot SPSC keyboard ring preserves every press & release (regression test for odd-seq parity drop).
   volatile uint8_t kbdRing[kKbdRingCap][8] = {};
