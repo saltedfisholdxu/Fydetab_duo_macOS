@@ -7,22 +7,22 @@ DEVICE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/fydetab-macos-tests.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "== [1/10] SwPacTests (3-tier Software PAC emulator) =="
+echo "== [1/22] SwPacTests (3-tier Software PAC emulator) =="
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/SwPac/SwPacTests.c" -o "$TMP/swpac-tests"
 "$TMP/swpac-tests"
 
-echo "== [2/10] SwPacPatcherTests (Tier-2 userspace patcher) =="
+echo "== [2/22] SwPacPatcherTests (Tier-2 userspace patcher) =="
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/SwPac/SwPacPatcherTests.c" -o "$TMP/swpac-patcher-tests"
 "$TMP/swpac-patcher-tests"
 
-echo "== [3/10] test-rewrite-arm64e-pac.py (Tier-1 offline de-PAC rewriter) =="
+echo "== [3/22] test-rewrite-arm64e-pac.py (Tier-1 offline de-PAC rewriter) =="
 python3 "$DEVICE/scripts/test-rewrite-arm64e-pac.py"
 
-echo "== [4/10] test-sdmmc-host.cpp (RK3588 DW-MSHC + write-range gating + PackedSeed) =="
+echo "== [4/22] test-sdmmc-host.cpp (RK3588 DW-MSHC + write-range gating + PackedSeed) =="
 c++ -std=c++17 -Wall -Wextra -Werror "$DEVICE/package/Rk3588Sdmmc/tests/test-sdmmc-host.cpp" -o "$TMP/test-sdmmc"
 "$TMP/test-sdmmc"
 
-echo "== [5/10] Zero-Brick eMMC redline, ADT interrupt rule, ASCII EFI titles, and <1000B cmdline checks =="
+echo "== [5/22] Zero-Brick eMMC redline, ADT interrupt rule, ASCII EFI titles, and <1000B cmdline checks =="
 python3 - "$DEVICE" <<'PY'
 import re, sys, tomllib
 from pathlib import Path
@@ -97,9 +97,17 @@ esp_src = (dev / "scripts/pack-fydetab-macos-esp.sh").read_text()
 if '"cpumask", "1"' in esp_src or '"cpumask", "16"' not in esp_src:
     sys.exit("FAIL: pack-fydetab-macos-esp.sh safe-1cpu must use cpumask=16 (boot CPU cpu4 bit 4)")
 series_lines = [l.strip() for l in (dev / "patches/xnu-12377/series").read_text().splitlines() if l.strip() and not l.strip().startswith("#")]
-for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch", "35-fydetab-cons-ops-index-writable.patch", "36-fydetab-panic-klog-flush.patch", "37-fydetab-range-file-backed.patch", "38-fydetab-login-fatal-signal.patch"):
+for req_patch in ("32-rk3588-wcomb-lower-dram.patch", "33-fydetab-vcputc-panic-lockless.patch", "34-fydetab-mali-gpu-bundle.patch", "35-fydetab-cons-ops-index-writable.patch", "36-fydetab-panic-klog-flush.patch", "37-fydetab-range-file-backed.patch", "38-fydetab-login-fatal-signal.patch", "39-fydetab-kernel-stack.patch", "40-fydetab-session-events.patch", "41-fydetab-gpu-sandbox-mig.patch", "42-fydetab-addon-bluetool.patch", "43-fydetab-getattrlist-dataprotect.patch"):
     if req_patch not in series_lines:
         sys.exit(f"FAIL: {req_patch} missing from patches/xnu-12377/series")
+stack_patch = (dev / "patches/xnu-12377/39-fydetab-kernel-stack.patch").read_text()
+if "+#define KERNEL_STACK_MULTIPLIER (2)" not in stack_patch or any(arg.split("=")[0] == "kernel_stack_pages" for arg in args):
+    sys.exit("FAIL: use 32 KiB compile-time thread stacks without a boot override")
+# TUNABLES runs before the log lock exists. Keep the banner first for FYDELOG2.
+if '+++ b/osfmk/kern/stack.c' in stack_patch or '+++ b/osfmk/kern/startup.c' not in stack_patch or not re.search(
+        r'log kernel version \*/\n\+\s*printf\("fydetab: thread stack=', stack_patch):
+    sys.exit("FAIL: report thread stack after the Darwin banner, never in early stack_init")
+
 wcomb_patch = (dev / "patches/xnu-12377/32-rk3588-wcomb-lower-dram.patch").read_text()
 if "0xF0000000ULL" not in wcomb_patch or "PMAP_MAP_BD_WCOMB" not in wcomb_patch or "VM_WIMG_WCOMB" not in wcomb_patch or "is_dram_addr(addr)" not in wcomb_patch:
     sys.exit("FAIL: 32-rk3588-wcomb-lower-dram.patch must exclude RK3588 MMIO [0xF0000000,0x100000000) in is_dram_addr() and cover WCOMB")
@@ -176,16 +184,72 @@ menu_ns = {"base_args": cmdline}
 exec(esp_src[esp_src.index("def replace_arg("):esp_src.index("new_toml = ")], menu_ns)
 exec(esp_src[esp_src.index("dual_snippet = "):esp_src.index('(dual_dir / "dualboot-entries.toml")')], menu_ns)
 sample_snippet = menu_ns["dual_snippet"]
-mac_ids = ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data", "macos-bound-log"]
+mac_ids = ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data", "macos-bound-log", "macos-login-log"]
 mac_entries = tomllib.loads(sample_snippet)["entry"]
+# Exercise Gate 4 with both real templates, including the two argument-free power actions.
+exec(esp_src[esp_src.index("new_toml = "):esp_src.index("with tempfile.TemporaryDirectory() as td:")], menu_ns)
+standalone = tomllib.loads(menu_ns["new_toml"])["entry"]
+gate_src = esp_src[esp_src.index("expected_ids = ["):esp_src.index("for e in dual_entries:")]
+def verify_profiles(standalone, overlay):
+    exec(gate_src, {"entries": standalone, "dual_entries": overlay,
+                    "ids": [e["id"] for e in standalone], "dual_ids": [e["id"] for e in overlay]})
+verify_profiles(standalone, mac_entries)
+for target, key, change in (("reset", "args", "ca-mask-safe=1"), ("shutdown", "action", "reset"),
+                            ("macos-live-log", "args", "fydetab-vc-keep=1"),
+                            ("macos-gui", "args", "ca-mask-safe=1"),
+                            ("macos-bound-log", "confirm_args", ["data-reset=1", "offline-hid-input=1"]),
+                            ("macos-bound-log", "confirm_titles", ["Bound FPK", "Touch HID"]),
+                            ("macos-bound-log", "confirm", "")):
+    bad = [dict(e) for e in standalone]
+    next(e for e in bad if e["id"] == target)[key] = change
+    try:
+        verify_profiles(bad, mac_entries)
+    except SystemExit:
+        continue
+    sys.exit(f"FAIL: Gate 4 accepted a malformed {target} entry")
+for target, override in (("macos-bound-log", "offline-hid-input=1"), ("macos-bound-log", "cpumask=31"), ("macos-live-log", "offline-hid-input=2"),
+                         ("macos-gui", "vmm-hide=other"), ("macos-safe-1cpu", "vmm-hide=bluetoothd"),
+                         ("macos-gui", "fyde-ui=1"), ("macos-safe-1cpu", "fydetab-bt=1"),
+                         ("macos-live-log", "fydetab-wifi=0"), ("macos-init-data", "fyde-ui=1"),
+                         ("macos-gui", "mali-stock-slabs=1"), ("macos-live-log", "mali-term-metal=1"),
+                         ("macos-gui", "ca-generic=1"), ("macos-live-log", "ca-generic=1"),
+                         ("macos-gui", "mali-panvk-fpk=bound"), ("macos-gui", "mali-login-metal=1"), ("macos-gui", "mali-icon-metal=0"),
+                         ("macos-login-log", "mali-icon-metal=0"), ("macos-login-log", "mali-login-metal=1")):
+    bad = [dict(e) for e in mac_entries]
+    next_entry = next(e for e in bad if e["id"] == target)
+    next_entry["args"] += " " + override
+    try:
+        verify_profiles(standalone, bad)
+    except SystemExit:
+        continue
+    sys.exit(f"FAIL: Gate 4 accepted unintended {target} option {override}")
+print("PASS: Gate 4 in standalone and dual menus, 25 invalid profiles rejected")
 if [e["id"] for e in mac_entries] != mac_ids:
     sys.exit("FAIL: unexpected macOS menu order")
 for e in mac_entries:
+    expected = ["ca-mask-safe=1"] if e["id"] in ("macos-live-log", "macos-bound-log", "macos-login-log") else []
+    if [v for v in e["args"].split() if v.partition("=")[0] == "ca-mask-safe"] != expected:
+        sys.exit(f"FAIL: incompatible QuartzCore options in {e['id']}")
     for extra in [""] + e.get("confirm_args", []):
         if len((e["args"] + " " + extra).strip().encode("ascii")) >= 1000:
             sys.exit(f"FAIL: command line too long for {e['id']}")
-if mac_entries[-1]["args"].split() != mac_entries[1]["args"].split() + ["mali-panvk-fpk=bound"]:
-    sys.exit("FAIL: Bound FPK Log must match Live Log except for FPK")
+if mac_entries[5]["args"].split() != mac_entries[1]["args"].split() + ["mali-icon-metal=0"]:
+    sys.exit("FAIL: icon experiment must only opt out the icon client")
+for e in mac_entries:
+    if any(a.startswith("fydetab-usb-echo=") for a in e["args"].split()):
+        sys.exit("FAIL: key echo in macOS menu")
+    if e["id"] != "macos-bound-log" and e.get("confirm_args", []) != (["data-reset=1"] if e["id"] == "macos-init-data" else []):
+        sys.exit("FAIL: unexpected reset option")
+diag = mac_entries[4]
+live = mac_entries[1]["args"].split()
+for extra, expected in zip(diag["confirm_args"], (
+        ["offline-hid-input=2" if a == "offline-hid-input=1" else a for a in live],
+        ["cpumask=31" if a == "cpumask=255" else a for a in live],
+        live + ["mali-panvk-fpk=bound"], live + ["ca-generic=1"],
+        live + ["mali-stock-slabs=1"], live + ["mali-term-metal=1"],
+        [{"fydetab-wifi=5":"fydetab-wifi=0", "fydetab-bt=1":"fydetab-bt=0"}.get(a,a) for a in live if a != "vmm-hide=bluetoothd"]), strict=True):
+    if sorted(diag["args"].split() + extra.split()) != sorted(expected):
+        sys.exit("FAIL: each diagnostic must match its Desktop Log comparison")
 
 legacy_ipados = """version = 1
 [boot]
@@ -261,10 +325,10 @@ ids4 = [e["id"] for e in p4["entry"]]
 if ids4[-(len(mac_ids) + 2):] != [*mac_ids, "reset", "shutdown"]:
     sys.exit(f"FAIL: dualboot merge fallback order wrong: {ids4!r}")
 
-print(f"PASS: fydeos-lan-flash-macos.sh dualboot merge verified (order={ids1[:7]}, idempotent, [ui] upsert + extra-key preservation)")
+print(f"PASS: fydeos-lan-flash-macos.sh dualboot merge verified (order={ids1[:8]}, idempotent, [ui] upsert + extra-key preservation)")
 PY
 
-echo "== [6/10] Darwin Mach-O inline asm ';' guardrail =="
+echo "== [6/22] Darwin Mach-O inline asm ';' guardrail =="
 python3 - "$DEVICE/package" <<'PY'
 import re, sys
 from pathlib import Path
@@ -289,7 +353,7 @@ if bad:
 print("PASS: zero ';' separators in package/ inline asm")
 PY
 
-echo "== [7/10] LinkStubs.c ABI & non-blocking fence contract test =="
+echo "== [7/22] LinkStubs.c ABI & non-blocking fence contract test =="
 cat > "$TMP/test-link-stubs.c" <<'EOF'
 #include <assert.h>
 #include <stdbool.h>
@@ -336,16 +400,59 @@ EOF
 cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/LinkStubs.c" "$TMP/test-link-stubs.c" -o "$TMP/test-link-stubs"
 "$TMP/test-link-stubs"
 
-echo "== [8/10] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
+echo "== [8/22] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror "$DEVICE/package/FydetabUsb/tests/test-usb-hid-host.cpp" -o "$TMP/test-usb-hid"
 "$TMP/test-usb-hid"
 
-echo "== [9/10] test-vop-fence-host.cpp (VOP2 direct-scanout Mali fence state machine, ASan+UBSan) =="
+echo "== [9/22] test-vop-fence-host.cpp (VOP2 direct-scanout Mali fence state machine, ASan+UBSan) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined "$DEVICE/package/FydetabVopDirect/tests/test-vop-fence-host.cpp" -o "$TMP/test-vop-fence"
 "$TMP/test-vop-fence"
 
-echo "== [10/10] Mali CSF register and cache-flush contract (ASan+UBSan) =="
+echo "== [10/22] Mali CSF register and cache-flush contract (ASan+UBSan) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -I"$DEVICE/package/Mali" "$DEVICE/tests/test-mali-job.cpp" -o "$TMP/test-mali-job"
 "$TMP/test-mali-job"
 
-echo "ALL 10 HOST TEST SUITES & GUARDRAILS PASSED!"
+echo "== [11/22] test-icon-tls.py (PanVK oversized TLS BO drop for all macOS clients, ASan+UBSan) =="
+python3 -B "$DEVICE/scripts/test-icon-tls.py"
+
+echo "== [12/22] test-metal-session.py (Metal policy, CA mask options, AIR64 CoreImage external names, ASan+UBSan) =="
+python3 -B "$DEVICE/scripts/test-metal-session.py"
+
+echo "== [13/22] test-metal-alias.py (0005 EntryNotFound/specializedName ASan+UBSan + 0006 multi-linked SPIR-V) =="
+python3 -B "$DEVICE/scripts/test-metal-alias.py"
+
+echo "== [14/22] test-metal-allowlist.py (Mali/plugin allowlist parity, IOGPU ASan safety, 0006–0009 m2v-runtime) =="
+python3 -B "$DEVICE/scripts/test-metal-allowlist.py"
+
+echo "== [15/22] test-mali-pool.py (Mali allocation failures and cache restoration, ASan+UBSan) =="
+python3 -B "$DEVICE/scripts/test-mali-pool.py"
+
+echo "== [16/22] PanVK command and TLS slab reuse =="
+python3 -B "$DEVICE/scripts/test-boot19-graphics.py"
+
+echo "== [17/22] AP6275P control, data queues, permissions and DHCP handling =="
+python3 -B "$DEVICE/scripts/test-macos-wifi.py"
+python3 -B "$DEVICE/scripts/test-wifi-flow.py"
+
+echo "== [18/22] Bluetooth H4 controller and TTY =="
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined "$DEVICE/package/FydetabBluetooth/tests/test-bluetooth-host.cpp" -o "$TMP/test-bt"
+"$TMP/test-bt"
+python3 -B "$DEVICE/scripts/test-fydetab-bluetooth.py"
+
+echo "== [19/22] Local console PTY, bounded terminal output and input =="
+python3 -B "$DEVICE/scripts/test-local-console.py"
+
+echo "== [20/22] Aqua-only desktop controls, shutdown dialog, signed resources =="
+python3 -B "$DEVICE/scripts/test-desktop.py"
+python3 -B "$DEVICE/scripts/test-widget-registration.py"
+
+echo "== [21/22] Halt ordering and emergency power delay =="
+python3 -B "$DEVICE/scripts/test-halt-sequence.py"
+
+echo "== [22/23] Session telemetry and log privacy =="
+python3 -B "$DEVICE/scripts/test-session-report.py"
+
+echo "== [23/23] Data-protect getattrlist/setattrlist & widget session-events patch =="
+python3 -B "$DEVICE/scripts/test-dataprotect-patch.py"
+
+echo "ALL 23 HOST TEST SUITES & GUARDRAILS PASSED!"

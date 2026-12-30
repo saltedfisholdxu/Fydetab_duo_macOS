@@ -4,7 +4,7 @@
 
   1. NativeMaliMetal.bundle (arm64e-apple-macos27.0):
        - Patched NativeMaliMetalPlugin.mm (IOGPUMetalDevice subclass, IOGPUMetalDeviceShim.h,
-         WindowServer render server, CI_ENABLE_MPS=0, CA triple-buffer & free-wakeup,
+         WindowServer render server, CI_ENABLE_MPS=0, CA mask compatibility and opt-in free-wakeup,
          /private/var/tmp/NativeMaliMetal.cache, no iPadOS 17 QC address pokes)
        - Patched NativeBridgeMetalFrontend.mm (0001 read-only IOSurface D-cache flush,
          WindowServer, macOS MTLFeatureSet, fillBaseLimits for IconRendering)
@@ -33,6 +33,10 @@ import uuid
 import zipfile
 import zlib
 from pathlib import Path
+
+from metal_isa import check_metal_isa
+from stage_macos_metal import stage as stage_metal
+from fydetab_commit_probe import patch_frontend, patch_plugin
 
 DEVICE = Path(__file__).resolve().parents[1]
 WORK_ROOT = Path(os.environ.get("FYDETAB_MACOS_WORK", DEVICE.parent)).resolve()
@@ -175,14 +179,15 @@ def stage_frontend_macos27(src_frontend: Path, patch_0001: Path, dst_frontend: P
     dst_frontend.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src_frontend, dst_frontend)
     # Apply Fydetab Duo patch 0001 (read-only IOSurface DC CVAC + wrapped no-copy buffer flush)
-    if patch_0001.is_file():
-        res = subprocess.run(
-            ["patch", "-p3", str(dst_frontend)],
-            input=patch_0001.read_bytes(),
-            capture_output=True,
-        )
-        if res.returncode != 0:
-            raise SystemExit(f"patch 0001 failed on frontend:\n{res.stdout.decode()}\n{res.stderr.decode()}")
+    if not patch_0001.is_file():
+        raise SystemExit(f"Missing required IOSurface coherency patch: {patch_0001}")
+    res = subprocess.run(
+        ["patch", "-p3", str(dst_frontend)],
+        input=patch_0001.read_bytes(),
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        raise SystemExit(f"patch 0001 failed on frontend:\n{res.stdout.decode()}\n{res.stderr.decode()}")
 
     src = dst_frontend.read_text(encoding="utf-8")
 
@@ -282,7 +287,61 @@ static void installAnswers(Class cls) {'''
     assert old_new_dev in src, "gDeviceObject=[cls new] anchor missing in frontend"
     src = src.replace(old_new_dev, new_new_dev, 1)
 
-    dst_frontend.write_text(src, encoding="utf-8")
+    # 4. Minimal bounded texture/IOSurface telemetry for NotificationCenter (at most 8 tex/heap + 8 iosurf = 16 lines)
+    old_nb_heap_impl = '@implementation NBHeap'
+    nc_tex_helper = '''// Minimal bounded texture/IOSurface telemetry for NotificationCenter (widget host):
+// at most 8 regular/heap textures and 8 IOSurface imports (16 lines total), zero noise for other processes.
+static void fydeLogNcTexture(const char *kind, MTLTextureDescriptor *d, IOSurfaceRef surface, NSUInteger plane, bool ok) {
+ const char *prog = getprogname();
+ if (!prog || strcmp(prog, "NotificationCenter") != 0 || !d) return;
+ static std::atomic<uint32_t> counts[2]{};
+ auto &slot = counts[surface ? 1 : 0];
+ if (slot.load(std::memory_order_relaxed) >= 8) return;
+ const uint32_t n = slot.fetch_add(1, std::memory_order_relaxed);
+ if (n >= 8) return;
+ char line[160];
+ if (surface) {
+  snprintf(line, sizeof line, "nc-tex#%u %s %lux%lu fmt=%lu use=%#lx swz=%llx sf=%08x pl=%lu/%zu ok=%d",
+           n + 1, kind, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat,
+           (unsigned long)d.usage, (unsigned long long)packedSwizzle(d.swizzle),
+           (unsigned)IOSurfaceGetPixelFormat(surface), (unsigned long)plane,
+           IOSurfaceGetPlaneCount(surface), ok ? 1 : 0);
+ } else {
+  snprintf(line, sizeof line, "nc-tex#%u %s %lux%lu fmt=%lu use=%#lx swz=%llx sm=%lu ok=%d",
+           n + 1, kind, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat,
+           (unsigned long)d.usage, (unsigned long long)packedSwizzle(d.swizzle),
+           (unsigned long)d.storageMode, ok ? 1 : 0);
+ }
+ forwardConsole(line);
+}
+@implementation NBHeap'''
+    assert old_nb_heap_impl in src, "@implementation NBHeap anchor missing in frontend"
+    src = src.replace(old_nb_heap_impl, nc_tex_helper, 1)
+
+    old_heap_tex = ''' NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
+ texture.parentHeap=(id<MTLHeap>)self;'''
+    new_heap_tex = ''' fydeLogNcTexture("heap",d,nullptr,0,true);
+ ''' + old_heap_tex
+    assert old_heap_tex in src, "NBHeap texture anchor missing in frontend"
+    src = src.replace(old_heap_tex, new_heap_tex, 1)
+
+    old_new_tex = ' NmbTexture *handle=nmb_texture_new(gDevice,&descriptor);noteFormat((uint32_t)descriptor.format,handle!=nullptr);'
+    new_new_tex = old_new_tex + '\n fydeLogNcTexture("tex",d,nullptr,0,handle!=nullptr);'
+    assert old_new_tex in src, "newTextureWithDescriptor anchor missing in frontend"
+    src = src.replace(old_new_tex, new_new_tex, 1)
+
+    old_iosurf_fail = ' if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}'
+    new_iosurf_fail = ' if(!texture){fydeLogNcTexture("iosurf",d,surface,plane,false);refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}'
+    assert old_iosurf_fail in src, "iosurface fail anchor missing in frontend"
+    src = src.replace(old_iosurf_fail, new_iosurf_fail, 1)
+
+    old_iosurf_ok = ' if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);'
+    new_iosurf_ok = old_iosurf_ok + '\n fydeLogNcTexture("iosurf",d,surface,plane,true);'
+    assert old_iosurf_ok in src, "iosurface ok anchor missing in frontend"
+    src = src.replace(old_iosurf_ok, new_iosurf_ok, 1)
+
+    dst_frontend.write_text(patch_frontend(src), encoding="utf-8")
 
 
 def stage_plugin_macos27(src_plugin: Path, dst_plugin: Path) -> None:
@@ -341,6 +400,56 @@ def stage_plugin_macos27(src_plugin: Path, dst_plugin: Path) -> None:
     assert old_clear_fb in src, "clearDeepFramebuffer anchor missing"
     src = src.replace(old_clear_fb, new_clear_fb, 1)
 
+    # Use the tested non-Metal login view in all normal profiles. The icon
+    # service is a separate experiment. The render server keeps its device.
+    # Log the image base in Live Log so a fatal PC can be symbolicated without
+    # installing a register-dumping signal handler in the login processes.
+    constructor = '__attribute__((constructor)) void bundleLoaded() {'
+    login_policy = '''bool bootArgValue(const char *, char *, size_t);
+bool clientProcess();
+
+static bool skipClientMetal(const char *prog) {
+    if (!prog || !*prog)
+        return true;
+    char value[16] = {};
+    // Terminal defaults to software rendering to avoid Metal shader/pool overhead;
+    // mali-term-metal=1 keeps an explicit opt-in path for testing.
+    if (!strcmp(prog, "Terminal"))
+        return !bootArgValue("mali-term-metal", value, sizeof value) || strcmp(value, "1") != 0;
+    if (!strcmp(prog, "SecurityAgent"))
+        return !bootArgValue("mali-login-metal", value, sizeof value) || strcmp(value, "1") != 0;
+    if (!strcmp(prog, "iconservicesagent"))
+        return bootArgValue("mali-icon-metal", value, sizeof value) && !strcmp(value, "0");
+    return false;
+}
+
+__attribute__((constructor)) void bundleLoaded() {
+    const char *prog = getprogname();
+    if (skipClientMetal(prog)) {
+        if (prog && *prog)
+            mlog("metal: b19 %s opted out of NativeMaliMetal", prog);
+        return;
+    }
+    if (!prog || (strcmp(prog, "WindowServer") != 0 && !clientProcess())) {
+        mlog("metal: b19 %s skipped (not in clientProcess)", (prog && *prog) ? prog : "?");
+        return;
+    }
+    if (!strcmp(prog, "iconservicesagent") || !strcmp(prog, "WindowServer"))
+        mlog("metal: b19 %s Metal, drop oversized TLS on reset", prog);
+    const bool login = !strcmp(getprogname(), "SecurityAgent") || !strcmp(getprogname(), "loginwindow");
+    char live[16] = {};
+    if ((login || !strcmp(getprogname(), "WindowServer")) &&
+        bootArgValue("fydetab-vc-keep", live, sizeof live) && !strcmp(live, "1")) {
+        Dl_info image = {};
+        if (dladdr(reinterpret_cast<const void *>(&bundleDirectory), &image))
+            mlog("metal: NativeMaliMetal base=%p pid=%d rcpc2=off build=b19", image.dli_fbase, getpid());
+    }'''
+    if src.count(constructor) != 1 or src.count('    installFaultHandler();') != 1:
+        raise SystemExit("NativeMaliMetal constructor changed")
+    src = src.replace(constructor, login_policy, 1)
+    # Avoid the plugin's generic stack sampler and exception-reason logger here too.
+    src = src.replace('    installFaultHandler();', '    if (login) return;\n    installFaultHandler();', 1)
+
     # 4. Update clientProcess() allowlist for macOS 27.3 + mali-plugin-grant override
     old_client = '''bool clientProcess() {
     // Which of the posters is the one on the lock screen depends on the Data volume (a fresh one picks the collections / photos posters, an older
@@ -356,7 +465,7 @@ def stage_plugin_macos27(src_plugin: Path, dst_plugin: Path) -> None:
 }'''
     new_client = '''bool clientProcess() {
     const char *prog = getprogname();
-    if (!prog || !prog[0])
+    if (skipClientMetal(prog))
         return false;
     char grant[512] = {};
     if (bootArgValue("mali-plugin-grant", grant, sizeof grant) && grant[0]) {
@@ -384,7 +493,10 @@ def stage_plugin_macos27(src_plugin: Path, dst_plugin: Path) -> None:
         "loginwindow", "Dock", "Finder", "ControlCenter", "NotificationCenter",
         "Setup Assistant", "SystemUIServer", "SystemSettings", "System Settings",
         "WallpaperAgent", "Spotlight", "Terminal", "Safari", "TextEdit",
-        "SecurityAgent", "iconservicesagent", "corebrightnessd", "talagent", "talagentd",
+        "SecurityAgent", "iconservicesagent", "corebrightnessd",
+        "MenuBarAgent", "Installer Progress", "TextInputMenuAgent",
+        "CursorUIViewService", "com.apple.dock.extra", "Mail",
+        "VTDecoderXPCService", "Siri AI", "avconferenced",
         "MTLCompilerService", "com.apple.WebKit.GPU", "com.apple.WebKit.WebContent",
         "WindowManager", "WallpaperImageExtension", "WallpaperVideoExtension",
         "WallpaperAerialsExtension", "Preview", "QuickLookUIService",
@@ -397,6 +509,56 @@ def stage_plugin_macos27(src_plugin: Path, dst_plugin: Path) -> None:
 }'''
     assert old_client in src, "clientProcess anchor missing"
     src = src.replace(old_client, new_client, 1)
+
+    # 4b. Report slow non-WindowServer VkPipeline makings (> 5000 ms) so clients are never blind spots
+    old_mem_loop = '''        if (timing && timing(text, sizeof text))
+            mlog("calls:%s", text);
+        sleep(1);
+    }
+    return nullptr;
+}'''
+    new_mem_loop = '''        if (timing && timing(text, sizeof text))
+            mlog("calls:%s", text);
+        if (i == 9 || i == 19 || i == 29 || i == 39) {
+            FydeVkSnapshot active{};
+            const int32_t count = fyde_vkactive_snapshot(&active, sizeof active);
+            for (int32_t k = 0; k < count && k < 4; ++k) {
+                const auto &r = active.rows[k];
+                if (r.age_ms > 5000)
+                    mlog("slow vkpipe active ms=%llu st=%llu p=%llu vs=%u fs=%u fn=%.27s,%.27s",
+                         (unsigned long long)r.age_ms, (unsigned long long)r.state,
+                         (unsigned long long)r.pipeline, (unsigned)r.vertex_words,
+                         (unsigned)r.fragment_words, r.first, r.last);
+            }
+        }
+        sleep(1);
+    }
+    return nullptr;
+}'''
+    assert old_mem_loop in src, "memoryThread loop anchor missing"
+    src = src.replace(old_mem_loop, new_mem_loop, 1)
+
+    old_open_dev = 'id openDevice(unsigned port) {'
+    new_open_dev = '''extern "C" void fyde_vkslow_set_sink(void (*)(const FydeVkActiveRow *, uint64_t, uint64_t, uint32_t));
+static void fydetabClientSlowVkPipe(const FydeVkActiveRow *row, uint64_t elapsedMs, uint64_t waitedMs, uint32_t ok) {
+    if (!row)
+        return;
+    mlog("slow vkpipe ms=%llu wall=%llu wait=%llu ok=%u st=%llu p=%llu vs=%u fs=%u fn=%.27s,%.27s",
+         (unsigned long long)elapsedMs, (unsigned long long)row->age_ms,
+         (unsigned long long)waitedMs, (unsigned)ok,
+         (unsigned long long)row->state, (unsigned long long)row->pipeline,
+         (unsigned)row->vertex_words, (unsigned)row->fragment_words,
+         row->first, row->last);
+}
+
+id openDevice(unsigned port) {'''
+    assert old_open_dev in src, "openDevice anchor missing"
+    src = src.replace(old_open_dev, new_open_dev, 1)
+
+    old_iosurf_comp = '        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);'
+    new_iosurf_comp = old_iosurf_comp + '\n        if (!server)\n            fyde_vkslow_set_sink(&fydetabClientSlowVkPipe);'
+    assert old_iosurf_comp in src, "CAEnableIOSurfaceCompression anchor missing"
+    src = src.replace(old_iosurf_comp, new_iosurf_comp, 1)
 
     # 5. macOS 27.3 env defaults (CI_ENABLE_MPS=0, NATIVE_METAL_SCHED_WAIT, M2V_YCBCR_FILTER=device)
     #    and macOS shader cache path (/private/var/tmp/NativeMaliMetal.cache for WindowServer,
@@ -416,7 +578,9 @@ def stage_plugin_macos27(src_plugin: Path, dst_plugin: Path) -> None:
             mkdir(candidates[4], 0700);
             strlcat(candidates[4], "/", sizeof candidates[4]);
         }'''
-    new_cache_block = '''        if (!bootArgHas("ci-mps=1"))
+    new_cache_block = '''        if (server && bootArgHas("mali-stock-slabs=1"))
+            setenv("FYDETAB_STOCK_SLABS", "1", 1);
+        if (!bootArgHas("ci-mps=1"))
             setenv("CI_ENABLE_MPS", "0", 0);
         char candidates[6][512] = {};
         if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 32))
@@ -523,43 +687,98 @@ def stage_plugin_macos27(src_plugin: Path, dst_plugin: Path) -> None:
     return openDevice(port);
 }
 @end'''
-    new_impl = '''@implementation NativeMaliMetalDevice
+    new_impl = '''#if TARGET_OS_OSX
+extern "C" void *fydetab_object_dispose(void *obj) __asm__("_object_dispose");
+static void fydetabShellDealloc(__unsafe_unretained id self, SEL _cmd) {
+    (void)_cmd;
+    // Uninitialized IOGPUMetalDevice shell (init never called): calling
+    // -[IOGPUMetalDevice dealloc] SIGSEGVs on zeroed ivars. Dispose directly
+    // so neither allowed nor denied callers leak a kept-array entry.
+    fydetab_object_dispose((__bridge void *)self);
+}
+#endif
+
+@implementation NativeMaliMetalDevice
+#if TARGET_OS_OSX
++ (void)initialize {
+    if (self == [NativeMaliMetalDevice class])
+        class_addMethod(self, sel_registerName("dealloc"), (IMP)fydetabShellDealloc, "v16@0:8");
+}
++ (instancetype)allocWithZone:(struct _NSZone *)zone {
+    if (strcmp(getprogname(), "WindowServer") != 0 && !clientProcess())
+        return nil;
+    return [super allocWithZone:zone];
+}
+#endif
 - (id)initWithAcceleratorPort:(unsigned)port {
 #if TARGET_OS_OSX
-    // Do NOT call [super init] on IOGPUMetalDevice (it would open an IOGPU user client),
-    // and retain self in a static array so ARC never calls -[IOGPUMetalDevice dealloc] on
-    // uninitialized IOGPUMetalDevice ivars when returning NBDevice from openDevice(port).
-    static NSMutableArray *kept;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ kept = [NSMutableArray array]; });
-    @synchronized(kept) { [kept addObject:self]; }
+    if (strcmp(getprogname(), "WindowServer") != 0 && !clientProcess())
+        return nil;
     if (!port)
         return nil;
+    return openDevice(port);
 #else
     self = [super init];
     if (!self || !port)
         return nil;
-#endif
     if (strcmp(getprogname(), "WindowServer") != 0 && !clientProcess())
         return nil;
     return openDevice(port);
+#endif
 }
 @end
 
 #if TARGET_OS_OSX
-__attribute__((constructor)) static void fydetabTripleBuffer() {
-    if (strcmp(getprogname(), "WindowServer") || bootArgHas("ca-triple-buffer=0"))
-        return;
+// Resolve options on the running QuartzCore, never by version-specific address or index.
+// ca-generic=1 leaves its original shader selection untouched for comparison.
+static bool fydetabOptionOn(const char *key) {
+    char value[16] = {};
+    return bootArgValue(key, value, sizeof value) && !strcmp(value, "1");
+}
+__attribute__((constructor)) static void fydetabCAOptions() {
+    const char *prog = getprogname();
+    if (!prog || !*prog) return;
+    const bool server = !strcmp(prog, "WindowServer");
+    if (skipClientMetal(prog) || (!server && !clientProcess())) return;
+    const bool masks = server && fydetabOptionOn("ca-mask-safe");
+    const bool triple = server && !bootArgHas("ca-triple-buffer=0");
+    const bool specialized = !fydetabOptionOn("ca-generic");
     auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+    auto getOption = reinterpret_cast<bool (*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOption"));
     auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
-    unsigned index = ~0u;
-    for (unsigned i = 0; optionName && i < 1024; ++i) {
+    unsigned applied = 0;
+    const char *names[] = {"CA_FORCE_TRIPLE_BUFFERED_LATENCY", "CA_DISABLE_INLINE_SDFS",
+                           "CA_DISABLE_SDF_BLEND_OPTIMIZATIONS", "CA_DISABLE_BACKDROP_COMPUTE"};
+    int disable = -1, force = -1;
+    for (unsigned i = 0; optionName && setOption && i < 1024; ++i) {
         const char *name = optionName(i);
         if (!name) break;
-        if (!strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY")) { index = i; break; }
+        if (!strcmp(name, "CA_DISABLE_GENERIC_SHADERS")) disable = int(i);
+        if (!strcmp(name, "CA_FORCE_GENERIC_SHADERS")) force = int(i);
+        for (unsigned j = 0; j < sizeof(names) / sizeof(names[0]); ++j) {
+            if ((j == 0 ? triple : masks) && !strcmp(name, names[j])) {
+                setOption(i, true);
+                if (getOption && getOption(i)) applied |= 1u << j;
+            }
+        }
     }
-    if (setOption && index != ~0u)
-        setOption(index, true);
+    // The first draw can block on a 343,915-word generic pipeline for >4 min.
+    // Apply to all Metal-allowed processes so non-WindowServer clients also get
+    // specialized shaders while keeping triple-buffer and ca-mask-safe WindowServer-only.
+    // Leave the pair untouched on an unknown ABI, and undo a partial change.
+    bool selected = false;
+    if (specialized && setOption && getOption && disable >= 0 && force >= 0) {
+        const bool oldDisable = getOption(disable), oldForce = getOption(force);
+        setOption(force, false);
+        setOption(disable, true);
+        selected = getOption(disable) && !getOption(force);
+        if (!selected) {
+            setOption(disable, oldDisable);
+            setOption(force, oldForce);
+        }
+    }
+    mlog("metal: b19 ca-mask-safe=%d options-requested=%#x options-set=%#x specialized=%d/%d",
+         masks, (triple ? 1u : 0u) | (masks ? 14u : 0u), applied, selected, specialized);
 }
 
 static std::atomic<uint64_t> gFydetabUpdateBegan{0}, gFydetabLastAsk{0};
@@ -574,7 +793,7 @@ static uint64_t fydetabHostTicks(double seconds) {
     return (uint64_t)(seconds * 1e9 * base.denom / base.numer);
 }
 __attribute__((constructor)) static void fydetabFreeWakeup() {
-    if (strcmp(getprogname(), "WindowServer") || bootArgHas("ca-free-wakeup=0"))
+    if (strcmp(getprogname(), "WindowServer") || !fydetabOptionOn("ca-free-wakeup"))
         return;
     unsigned hz = 60;
     char val[16] = {};
@@ -588,14 +807,16 @@ __attribute__((constructor)) static void fydetabFreeWakeup() {
     static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
     Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
     Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
-    if (!wake || !begin || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4)
+    // A different runtime ABI must use QuartzCore's original scheduling.
+    if (!wake || !begin || strcmp(method_getTypeEncoding(wake), "d16@0:8") ||
+        strcmp(method_getTypeEncoding(begin), "v28@0:8^v16B24"))
         return;
     static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
-    static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
-    method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id self, void *update, uint64_t software) {
+    static auto beginOriginal = reinterpret_cast<void (*)(id, SEL, void *, bool)>(method_getImplementation(begin));
+    method_setImplementation(begin, imp_implementationWithBlock(^void(id self, void *update, bool software) {
         const uint64_t now = mach_absolute_time(), asked = gFydetabLastAsk.load(std::memory_order_relaxed);
         gFydetabUpdateBegan.store(asked && now - asked < fydetabHostTicks(0.003) ? asked : now, std::memory_order_relaxed);
-        return beginOriginal(self, beginSel, update, software);
+        beginOriginal(self, beginSel, update, software);
     }));
     method_setImplementation(wake, imp_implementationWithBlock(^double(id self) {
         const double grid = wakeGrid(self, wakeSel);
@@ -603,17 +824,17 @@ __attribute__((constructor)) static void fydetabFreeWakeup() {
         const uint64_t began = gFydetabUpdateBegan.load(std::memory_order_relaxed);
         if (grid <= 0 || !began) return grid;
         const double now = fydetabHostSeconds(mach_absolute_time()), start = fydetabHostSeconds(began);
-        if (now - start > 1.0) return grid;
+        if (now < start || now - start > 1.0) return grid;
         const double due = start + refresh - 0.0005, ahead = start + 1.25 * refresh + 0.001;
         if (now < due) return due < grid ? due : grid;
-        return now > ahead ? now : ahead;
+        return now >= ahead ? grid : ahead;
     }));
 }
 #endif'''
     assert old_impl in src, "@implementation NativeMaliMetalDevice anchor missing"
     src = src.replace(old_impl, new_impl, 1)
 
-    dst_plugin.write_text(src, encoding="utf-8")
+    dst_plugin.write_text(patch_plugin(src), encoding="utf-8")
 
 
 def main() -> None:
@@ -651,7 +872,9 @@ def main() -> None:
     patched_plugin = args.work_dir / "NativeMaliMetalPlugin.macos27.mm"
     patched_frontend = args.work_dir / "NativeBridgeMetalFrontend.macos27.mm"
     stage_plugin_macos27(args.malimetal / "metal-plugin/NativeMaliMetalPlugin.mm", patched_plugin)
-    stage_frontend_macos27(args.malimetal / "metal-plugin/frontend/NativeBridgeMetalFrontend.mm", args.patch_0001, patched_frontend)
+    sources = args.work_dir / "macos-src"
+    stage_metal(args.malimetal / "metal-plugin", sources)
+    stage_frontend_macos27(sources / "frontend/NativeBridgeMetalFrontend.mm", args.patch_0001, patched_frontend)
 
     # Rename the 7 PAC callback imports in libnative_metal_bridge.a -> libnative_metal_bridge_pac.a
     pac_bridge = args.work_dir / "libnative_metal_bridge_pac.a"
@@ -680,13 +903,12 @@ def main() -> None:
         "-Wall", "-Wextra", "-Wno-deprecated-declarations", "-Wno-unused-parameter",
         "-Wno-unused-function", "-Wno-missing-field-initializers",
         "-bundle", "-Wl,-fixup_chains", "-Wl,-dead_strip", f"-Wl,-map,{link_map}",
-        "-I", args.malimetal / "metal-plugin/frontend",
-        "-I", args.malimetal / "metal-plugin/frontend/bridge",
+        "-I", sources / "frontend",
+        "-I", sources / "frontend/bridge",
         "-I", args.unixnu / "drivers/AdrenoMetal",
         "-I", DEVICE / "package/Mali",
         "-x", "objective-c++", patched_plugin, patched_frontend,
         "-x", "none", boundary_o, pac_bridge,
-        "-lobjc",
         "-framework", "Foundation", "-framework", "Metal", "-framework", "IOSurface",
         "-framework", "IOKit", "-framework", "CoreFoundation", "-framework", "CoreGraphics",
         "-framework", "ImageIO",
@@ -699,6 +921,7 @@ def main() -> None:
     run([sys.executable, REWRITER, metal_exe, "--in-place", "--verify", "--stats"])
     # Strip debug stabs only if safe? NEVER run llvm-strip -x; check 8B LINKEDIT alignment directly!
     check_arm64e_macho_and_linkedit(metal_exe)
+    check_metal_isa(metal_exe.read_bytes())
     shutil.rmtree(metal_macos / "NativeMaliMetal.dSYM", ignore_errors=True)
 
     # Copy de-PAC'd libvulkan_panfrost.dylib beside NativeMaliMetal and 4 KiB sign it FIRST
@@ -771,6 +994,9 @@ def main() -> None:
     # =========================================================================
     # 4. Pack NGPUADD2 & v2 Owner TrustCache bundle
     # =========================================================================
+    from fydetab_desktop import build as build_desktop
+    desktop_files, desktop_hashes = build_desktop(DEVICE, args.work_dir, sdk, codesign_4k, args.pagesize)
+    print(f"  PASS: board controls ({len(desktop_files)} files, {len(desktop_hashes)} signatures)")
     print("== [4/4] Packing NGPUADD2 addon & Owner TrustCache bundle ==")
     entries: list[tuple[str, int, bytes]] = [
         ("bootshim/apfs_boot_util", 0o755, shim_exe.read_bytes()),
@@ -784,6 +1010,7 @@ def main() -> None:
         rel = "Library/Audio/Plug-Ins/HAL/Evb10Audio.driver/" + path.relative_to(audio_bundle).as_posix()
         entries.append((rel, mode, path.read_bytes()))
 
+    entries.extend(desktop_files)
     body = bytearray()
     for name, mode, data in entries:
         encoded = name.encode("utf-8") + b"\x00"
@@ -795,7 +1022,9 @@ def main() -> None:
     addon_path = args.out_dir / "macos-bootshim.addon"
     addon_path.write_bytes(addon_blob)
 
-    own_hashes = sorted({bytes.fromhex(h) for h in (shim_cdhash, metal_cdhash, panvk_cdhash, audio_cdhash)})
+    own_hashes = sorted({bytes.fromhex(h) for h in (shim_cdhash, metal_cdhash, panvk_cdhash, audio_cdhash, *desktop_hashes.values())})
+    if len(own_hashes) != 6:
+        raise SystemExit("FATAL: expected six unique signed programs")
     own_uuid = uuid.uuid5(uuid.NAMESPACE_URL, "org.fydetabduo.macos27.owner:" + "".join(h.hex() for h in own_hashes))
     own_mod = struct.pack("<I16sI", 2, own_uuid.bytes, len(own_hashes)) + b"".join(h + bytes([2, 0, 0, 0]) for h in own_hashes)
 
@@ -828,6 +1057,7 @@ def main() -> None:
             "NativeMaliMetal": metal_cdhash,
             "libvulkan_panfrost.dylib": panvk_cdhash,
             "Evb10Audio": audio_cdhash,
+            **desktop_hashes,
         },
         "pagesize": args.pagesize,
         "trust_bundle_path": str(trust_path),

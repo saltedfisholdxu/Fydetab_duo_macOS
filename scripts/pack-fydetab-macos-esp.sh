@@ -96,11 +96,34 @@ def replace_arg(line: str, key: str, val: str) -> str:
     return " ".join(out)
 
 # RK3588S boot core is A55 cpu4 (bit 4 = 16); cpumask=1 disables the boot CPU and panics arm_init.c:662.
-live_log_args = replace_arg(base_args, "fydetab-vc-keep", "1")
-# Keep the standard menu positions. Only change WindowServer's forward pixel
-# kill rule in the diagnostic entry so it can be compared with Live Log.
-bound_args = replace_arg(live_log_args, "mali-panvk-fpk", "bound")
-safe_args = replace_arg(replace_arg(base_args, "smp", "0"), "cpumask", "16")
+# boot-63 exercised all eight cores through the desktop. Keep a five-core
+# control in the diagnostic chooser and disable radios on recovery paths.
+recovery_args = base_args + " fydetab-wifi=0"
+# The tablet has a physical H4 radio. UniXNU supports hardware presentation
+# per consumer. Scope that setting to the H4 service when the UART is enabled.
+gui_args = replace_arg(base_args, "cpumask", "255") + " fyde-ui=1 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd"
+live_log_args = replace_arg(gui_args, "fydetab-vc-keep", "1")
+live_log_args = replace_arg(live_log_args, "ca-mask-safe", "1")
+# The landscape menu is full. Keep diagnostic variants under entry 7.
+# UniXNU appends the selected confirm_args, so omit HID mode and cpumask from their base.
+diag_args = " ".join(
+    a for a in live_log_args.split()
+    if not a.startswith(("offline-hid-input=", "cpumask=", "fydetab-wifi=", "fydetab-bt=", "vmm-hide="))
+)
+# Keep the legacy menu ID for dual-boot merger compatibility.
+icon_args = replace_arg(live_log_args, "mali-icon-metal", "0")
+safe_args = replace_arg(replace_arg(recovery_args, "smp", "0"), "cpumask", "16")
+
+import json
+diag_titles = json.dumps(["Touch HID", "5-Core (cpumask=31)", "Bound FPK", "Stock CA shaders",
+                          "Stock slab pool", "Terminal Metal", "Radios off"])
+regular = "offline-hid-input=1 cpumask=255 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd"
+diag_choices = json.dumps([
+    regular.replace("input=1", "input=2"), regular.replace("mask=255", "mask=31"),
+    regular + " mali-panvk-fpk=bound", regular + " ca-generic=1",
+    regular + " mali-stock-slabs=1", regular + " mali-term-metal=1",
+    "offline-hid-input=1 cpumask=255 fydetab-wifi=0 fydetab-bt=0",
+])
 
 new_toml = f'''version = 1
 [boot]
@@ -119,11 +142,11 @@ title = "macOS 27.3 (SW-PAC)"
 type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
-args = "{base_args}"
+args = "{gui_args}"
 
 [[entry]]
 id = "macos-live-log"
-title = "macOS 27.3 (Live Log)"
+title = "macOS 27.3 (Desktop Log)"
 type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
@@ -146,15 +169,26 @@ confirm_args = ["data-reset=1"]
 type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
-args = "{base_args}"
+args = "{recovery_args}"
 
 [[entry]]
 id = "macos-bound-log"
-title = "macOS 27.3 (Bound FPK Log)"
+title = "macOS 27.3 (Diagnostics Log)"
+confirm = "Choose one diagnostic for this boot"
+confirm_titles = {diag_titles}
+confirm_args = {diag_choices}
 type = "xnu"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
-args = "{bound_args}"
+args = "{diag_args}"
+
+[[entry]]
+id = "macos-login-log"
+title = "macOS 27.3 (Icons No Metal Log)"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "{icon_args}"
 
 [[entry]]
 id = "reset"
@@ -186,11 +220,11 @@ title = "macOS 27.3 (SW-PAC)"
 type = "xnu"
 path = "Payloads-macos27/kernel.macho"
 initrd = "Payloads-macos27/scratch-data.img"
-args = "{base_args}"
+args = "{gui_args}"
 
 [[entry]]
 id = "macos-live-log"
-title = "macOS 27.3 (Live Log)"
+title = "macOS 27.3 (Desktop Log)"
 type = "xnu"
 path = "Payloads-macos27/kernel.macho"
 initrd = "Payloads-macos27/scratch-data.img"
@@ -213,15 +247,26 @@ confirm_args = ["data-reset=1"]
 type = "xnu"
 path = "Payloads-macos27/kernel.macho"
 initrd = "Payloads-macos27/scratch-data.img"
-args = "{base_args}"
+args = "{recovery_args}"
 
 [[entry]]
 id = "macos-bound-log"
-title = "macOS 27.3 (Bound FPK Log)"
+title = "macOS 27.3 (Diagnostics Log)"
+confirm = "Choose one diagnostic for this boot"
+confirm_titles = {diag_titles}
+confirm_args = {diag_choices}
 type = "xnu"
 path = "Payloads-macos27/kernel.macho"
 initrd = "Payloads-macos27/scratch-data.img"
-args = "{bound_args}"
+args = "{diag_args}"
+
+[[entry]]
+id = "macos-login-log"
+title = "macOS 27.3 (Icons No Metal Log)"
+type = "xnu"
+path = "Payloads-macos27/kernel.macho"
+initrd = "Payloads-macos27/scratch-data.img"
+args = "{icon_args}"
 # --- END Fydetab Duo macOS 27.3 Dual-Boot ---
 '''
 (dual_dir / "dualboot-entries.toml").write_text(dual_snippet)
@@ -229,10 +274,12 @@ print("  Wrote standalone unixnu.toml and dual-boot overlay:", dual_dir)
 PY
 
 echo "== [3/3] Running 4-Gate Hard Verification on $PAYLOAD_IMG =="
-python3 - "$PAYLOAD_IMG" "$PAYLOAD_JSON" "$KERNEL_SWPAC" "$TRUST_CACHE" "$DATA_RAMDISK" "$BOOTSHIM_ADDON" "$DUALBOOT_DIR" <<'PY'
+python3 - "$PAYLOAD_IMG" "$PAYLOAD_JSON" "$KERNEL_SWPAC" "$TRUST_CACHE" "$DATA_RAMDISK" "$BOOTSHIM_ADDON" "$DUALBOOT_DIR" "$DEVICE/scripts" <<'PY'
 import hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, tomllib, zlib
 
-payload_img, payload_json, kernel_macho, trust_cache, data_ramdisk, gpu_addon, dualboot_dir = sys.argv[1:8]
+payload_img, payload_json, kernel_macho, trust_cache, data_ramdisk, gpu_addon, dualboot_dir, scripts = sys.argv[1:]
+sys.path.insert(0, scripts)
+from metal_isa import check_metal_isa
 
 def sha256(path):
     h = hashlib.sha256()
@@ -245,6 +292,29 @@ def mtool(tool, *args):
     return subprocess.run([shutil.which(tool), *args], check=True, capture_output=True)
 
 # Gate 1: FAT32 payloads + NGPUADD2 bootshim
+import mmap
+with open(kernel_macho, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as kernel:
+    for tag in (b"fydetab: session-exec ", b"fydetab: session-exit ", b"fydetab: login-fatal ", b"fydetab: kobj grant ", b"fydetab: kobj deny "):
+        if kernel.find(tag) < 0:
+            raise SystemExit(f"FATAL [Gate 1]: missing diagnostic tag in kernel: {tag!r}")
+    for marker in (b"fydetab: macOS b19.8 halt-policy=after-drain", b"view(console=%u blank=%u pm=%u/%u touch=%u mouse=%u)",
+                   b"fydetab: halt watchdog armed after drain (6s)",
+                   b"fydetab: halt watchdog skipped busy=",
+                   b"fydetab-bt: stages map_ms=", b"fydetab-bt: cu.BLTH opened count=",
+                   b"fydetab-bt: HYM8563 CLKOUT %s\n", b"32768-inherited\0", b"32768-enabled\0",
+                   b"other-rate-preserved\0", b"read-failed\0", b"write-failed\0",
+                   b"readback-failed\0", b"readback-mismatch\0",
+                   b"registered=%u off_ms=%u\n", b"late_ack=%u",
+                   b"FydetabEthernet: bridge rx=", b"fydetab-wifi: TX flow offline state=",
+                   b"fydetab: desktop state=", b"fydetab: menu-diag ",
+                   b"fydetab: widget-state=", b"PhotosReliveWidget\0", b"fydetab: widget-trace=", b"fydetab: menu-trace=", b"fydetab: console-stage=", b"fydetab: pty-data ",
+                   b"fydetab-bt: cu.BLTH ready", b"fydetab-bt: h4 tx#", b"mac-address-bluetooth0\0",
+                   b"fydetab-wifi: FW booted", b"FydetabWifiScanList",
+                   b"AP6275P carrier ", b"vmm-hide\0", b"FydetabDesktopStatus", b"Terminal\0", b"fydetab-wifi\0"):
+        if kernel.find(marker) < 0:
+            raise SystemExit(f"FATAL [Gate 1]: missing board marker {marker!r}")
+    if kernel.find(b"fydetab: thread stack=%u page=%u align_shift=%d (bootstrap)") < 0:
+        raise SystemExit("FATAL [Gate 1]: missing Fydetab thread stack diagnostic in kernel")
 mdir_out = mtool("mdir", "-i", payload_img, "::/EFI/UniXNU/Payloads/").stdout.decode("utf-8", "replace")
 required = ["kernel.macho", "kernel.macho.adt", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "scratch-data.img"]
 present = {}
@@ -266,23 +336,35 @@ if atotal != len(addon_raw):
 # Check the binaries being shipped. A menu with an unsupported FPK switch
 # would silently exercise the same code path for both comparison runs.
 fpk_markers = {
-    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal": (b"mali-panvk-fpk", b"PANVK_FPK"),
-    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/libvulkan_panfrost.dylib": (b"PANVK_FPK", b"bound\0"),
+    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal": (b"mali-panvk-fpk", b"PANVK_FPK", b"mali-login-metal", b"mali-icon-metal", b"rcpc2=off build=b19", b"mali-term-metal", b"fyde_slab_stats", b"vkslabs reuse=", b"vktls req=", b"vktarget hit=", b"FYDETAB_STOCK_SLABS", b"CA_DISABLE_GENERIC_SHADERS", b"CA_FORCE_GENERIC_SHADERS", b"CAGetDebugOption", b"specialized=%d/%d", b"ca-generic", b"vkactive", b"vktranslate", b"b17 private alias", b"skipped (not in clientProcess)", b"m2v: b17 skip predicted", b"device-OOM total=", b"pending_ms=", b"vkcache load=", b"CA_DISABLE_INLINE_SDFS", b"CA_DISABLE_BACKDROP_COMPUTE", b"CA_DISABLE_SDF_BLEND_OPTIMIZATIONS", b"ca-mask-safe", b"externFunctionNames", b"newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", b"slow vkpipe ms=", b"nc-tex#"),
+    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/libvulkan_panfrost.dylib": (b"PANVK_FPK", b"bound\0", b"FYDETAB_TLS_KEEP_BIG\0", b"fyde_slab_stats", b"FYDETAB_STOCK_SLABS"),
 }
+from fydetab_desktop import MODES, validate as validate_desktop
+desktop = {}
 names, at = [], 24
 for _ in range(acount):
-    nlen, _, raw_len, packed = struct.unpack_from("<IIQQ", addon_raw, at)
+    nlen, mode, raw_len, packed = struct.unpack_from("<IIQQ", addon_raw, at)
     at += 24
     names.append(addon_raw[at : at + nlen - 1].decode("utf-8", "replace"))
     at += (nlen + 7) & ~7
+    if names[-1] in MODES:
+        plain = zlib.decompress(addon_raw[at:at + packed])
+        if len(plain) != raw_len:
+            raise SystemExit("FATAL [Gate 1b]: wrong length of desktop file")
+        desktop[names[-1]] = mode, plain
     if names[-1] in fpk_markers:
         binary = zlib.decompress(addon_raw[at:at + packed])
         if len(binary) != raw_len or not all(marker in binary for marker in fpk_markers[names[-1]]):
-            raise SystemExit(f"FATAL [Gate 1b]: missing FPK diagnostic support in {names[-1]}")
+            raise SystemExit(f"FATAL [Gate 1b]: missing required macOS graphics markers in {names[-1]}")
+        check_metal_isa(binary)
     at += (packed + 7) & ~7
 if at != len(addon_raw) or len(set(names)) != len(names):
     raise SystemExit("FATAL [Gate 1b]: invalid NGPUADD2 layout or duplicate entry")
+validate_desktop(desktop)
 required_addon = [
+    *MODES,
+    "GPUBundles/NativeMaliMetal.bundle/Contents/_CodeSignature/CodeResources",
+    "Library/Audio/Plug-Ins/HAL/Evb10Audio.driver/Contents/_CodeSignature/CodeResources",
     "bootshim/apfs_boot_util",
     "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal",
     "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/libvulkan_panfrost.dylib",
@@ -291,9 +373,9 @@ required_addon = [
     "Library/Audio/Plug-Ins/HAL/Evb10Audio.driver/Contents/Info.plist",
 ]
 missing_addon = [r for r in required_addon if r not in names]
-if missing_addon:
+if missing_addon or set(names) != set(required_addon):
     raise SystemExit(f"FATAL [Gate 1b]: required entries missing from NGPUADD2: {missing_addon} (have {names})")
-print(f"  [PASS Gate 1] FAT32 Payloads + NGPUADD2 ({len(names)} files: Metal + PanVK + Audio HAL + bootshim):", ", ".join(f"{k}={present[k]}B" for k in required))
+print(f"  [PASS Gate 1] FAT32 Payloads + NGPUADD2 ({len(names)} files: Metal + PanVK + Audio HAL + bootshim + desktop + Wi-Fi):", ", ".join(f"{k}={present[k]}B" for k in required))
 
 # Gate 2: payload.json SHA-256 verification
 meta = json.loads(open(payload_json).read())
@@ -319,7 +401,9 @@ with tempfile.TemporaryDirectory() as td:
             raise SystemExit(f"FATAL [Gate 3]: missing required ADT token {tok!r}")
     if b"partially-occluded-display" in adt_raw:
         raise SystemExit("FATAL [Gate 3]: presence-only partially-occluded-display must be removed from ADT")
-print("  [PASS Gate 3] kernel.macho.adt verified (fyde,fydetab-duo, kernel-ctrr-to-be-enabled, no notch, PackedRAMDisk, vmm-present, lower-bank RAM)")
+    if b"ephemeral-storage" in adt_raw:
+        raise SystemExit("FATAL [Gate 3]: /chosen/ephemeral-storage must be absent when persistent_data=true (breaks usermanagerd persona init)")
+print("  [PASS Gate 3] kernel.macho.adt verified (fyde,fydetab-duo, kernel-ctrr-to-be-enabled, no notch, persistent_data, PackedRAMDisk, vmm-present, lower-bank RAM)")
 
 # Gate 4: unixnu.toml schema (version=1, [boot], [ui] zero-clipping, type="xnu", ASCII titles, cmdline < 1000B)
 #         + dualboot-entries.toml Gate D compatibility verification
@@ -387,9 +471,9 @@ if len(entries) > max_rows_portrait or len(entries) > max_rows_landscape:
         f"FATAL [Gate 4]: menu clipping detected! entries={len(entries)}, "
         f"MaxRows(1600x2560)={max_rows_portrait}, MaxRows(2560x1600)={max_rows_landscape}"
     )
-if min(max_rows_portrait, max_rows_landscape) < 14:
+if min(max_rows_portrait, max_rows_landscape) < 15:
     raise SystemExit(
-        f"FATAL [Gate 4]: [ui] clips 14-entry dual-boot menu! "
+        f"FATAL [Gate 4]: [ui] clips 15-entry dual-boot menu! "
         f"MaxRows(1600x2560)={max_rows_portrait}, MaxRows(2560x1600)={max_rows_landscape}"
     )
 
@@ -400,14 +484,25 @@ def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
     if e.get("path") != f"{expected_prefix}/kernel.macho" or e.get("initrd") != f"{expected_prefix}/scratch-data.img":
         raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} path/initrd mismatch: {e.get('path')!r}, {e.get('initrd')!r}")
     args = e.get("args") or ""
+    if any(arg.split("=", 1)[0] == "kernel_stack_pages" for arg in args.split()):
+        raise SystemExit(f"FATAL [Gate 4]: {eid!r} overrides the compile-time thread stack")
     n = len(args.encode("ascii"))
     if n >= 1000:
         raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} args len {n} >= 1000")
     for extra in (e.get("confirm_args") or []):
-        eff = len(f"{args} {extra}".encode("ascii"))
+        eff_line = f"{args} {extra}"
+        eff = len(eff_line.encode("ascii"))
         n = max(n, eff)
         if eff >= 1000:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} confirmed args len {eff} >= 1000")
+        keys = [tok.split("=", 1)[0] for tok in eff_line.split()]
+        for dup_key in ("offline-hid-input", "cpumask", "fyde-ui", "fydetab-wifi", "fydetab-bt", "vmm-hide", "mali-stock-slabs", "mali-term-metal"):
+            if keys.count(dup_key) > 1:
+                raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} duplicate {dup_key} in confirmed args")
+        for m_cm in re.finditer(r"\bcpumask=(\S+)", eff_line):
+            mask_val = int(m_cm.group(1), 0)
+            if (mask_val & 0x10) == 0:
+                raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} confirmed cpumask={m_cm.group(1)} disables RK3588S boot CPU cpu4 (bit 4)!")
     for req_arg in ("sw-pac=canonical", "sdmmc-gpt-part=macos_userdata", "sdmmc-boot-manifest=0", "apfs-boot-shim=1", "acm_fastsim=1", "use_contiguous_hint=0", "wdt=-1", "rk3588-gpu-min=400", "mali=8", "mali-metal=1", "gpu-addon=1", "no-lc=1"):
         if req_arg not in args:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} missing required boot-arg {req_arg!r}")
@@ -420,7 +515,7 @@ def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} cpumask={m_mask.group(1)} disables RK3588S boot CPU cpu4 (bit 4)!")
     if any(a.split("=", 1)[0] == "data-reset" for a in args.split()):
         raise SystemExit(f"FATAL [Gate 4]: unconfirmed data-reset in {eid!r}")
-    if eid != "macos-init-data" and e.get("confirm_args"):
+    if eid not in ("macos-init-data", "macos-bound-log") and e.get("confirm_args"):
         raise SystemExit(f"FATAL [Gate 4]: unexpected confirm_args in {eid!r}")
     if eid == "macos-init-data":
         if not e.get("confirm") or not e.get("confirm_titles") or e.get("confirm_args") != ["data-reset=1"]:
@@ -443,23 +538,72 @@ if "# --- BEGIN Fydetab Duo macOS 27.3 Dual-Boot ---" not in dual_raw or "# --- 
 dual_parsed = tomllib.loads("version = 1\n" + dual_raw)
 dual_entries = dual_parsed.get("entry") or []
 dual_ids = [e.get("id") for e in dual_entries]
-expected_ids = ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data", "macos-bound-log"]
+expected_ids = ["macos-gui", "macos-live-log", "macos-safe-1cpu", "macos-init-data", "macos-bound-log", "macos-login-log"]
 if dual_ids != expected_ids or ids != expected_ids + ["reset", "shutdown"]:
     raise SystemExit(f"FATAL [Gate 4]: wrong menu order {ids!r} / {dual_ids!r}")
 for menu in (entries, dual_entries):
     by_id = {e["id"]: e for e in menu}
     live = by_id["macos-live-log"]["args"].split()
-    bound = by_id["macos-bound-log"]
-    if bound.get("confirm_args") or bound["args"].split() != live + ["mali-panvk-fpk=bound"]:
-        raise SystemExit("FATAL [Gate 4]: Bound FPK Log must only change the FPK rule")
-    if any(arg.startswith("mali-panvk-fpk=") for e in menu if e is not bound for arg in e.get("args", "").split()):
-        raise SystemExit("FATAL [Gate 4]: FPK override outside the diagnostic entry")
+    for e in menu:
+        if e["id"] in ("reset", "shutdown"):
+            if e.get("type") != "action" or e.get("action") != e["id"] or "args" in e or "confirm_args" in e:
+                raise SystemExit("FATAL [Gate 4]: malformed power action")
+            continue
+        expected = ["ca-mask-safe=1"] if e["id"] in ("macos-live-log", "macos-bound-log", "macos-login-log") else []
+        if [v for v in e["args"].split() if v.partition("=")[0] == "ca-mask-safe"] != expected:
+            raise SystemExit("FATAL [Gate 4]: wrong QuartzCore compatibility profile")
+    diag = by_id["macos-bound-log"]
+    icons = by_id["macos-login-log"]
+    if icons.get("confirm_args") or icons["args"].split() != live + ["mali-icon-metal=0"]:
+        raise SystemExit("FATAL [Gate 4]: icon experiment must only change the icon client")
+    for e in menu:
+        controls = [a for a in e.get("args", "").split()
+                    if a.partition("=")[0] in ("mali-icon-metal", "mali-login-metal")]
+        if controls != (["mali-icon-metal=0"] if e is icons else []):
+            raise SystemExit("FATAL [Gate 4]: unexpected Metal client policy")
+    if any(a.startswith("fydetab-usb-echo=") for e in menu for a in e.get("args", "").split()):
+        raise SystemExit("FATAL [Gate 4]: key echo is not permitted")
+    expected_diag_titles = ["Touch HID", "5-Core (cpumask=31)", "Bound FPK", "Stock CA shaders", "Stock slab pool", "Terminal Metal", "Radios off"]
+    expected_diag_args = [
+        "offline-hid-input=2 cpumask=255 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd",
+        "offline-hid-input=1 cpumask=31 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd",
+        "offline-hid-input=1 cpumask=255 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd mali-panvk-fpk=bound",
+        "offline-hid-input=1 cpumask=255 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd ca-generic=1",
+        "offline-hid-input=1 cpumask=255 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd mali-stock-slabs=1",
+        "offline-hid-input=1 cpumask=255 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd mali-term-metal=1",
+        "offline-hid-input=1 cpumask=255 fydetab-wifi=0 fydetab-bt=0",
+    ]
+    dropped = {"offline-hid-input=1", "cpumask=255", "fydetab-wifi=5", "fydetab-bt=1", "vmm-hide=bluetoothd"}
+    if (not diag.get("confirm") or diag.get("confirm_titles") != expected_diag_titles
+            or diag.get("confirm_args") != expected_diag_args
+            or diag["args"].split() != [a for a in live if a not in dropped]):
+        raise SystemExit("FATAL [Gate 4]: invalid diagnostic titles, choices or base")
+    for e in menu:
+        if e["id"] in ("reset", "shutdown"):
+            continue
+        args = e["args"].split()
+        controls = [a for a in args if a.partition("=")[0] in ("offline-hid-input", "mali-panvk-fpk", "ca-generic", "mali-stock-slabs", "mali-term-metal")]
+        if controls != ([] if e is diag else ["offline-hid-input=1"]):
+            raise SystemExit("FATAL [Gate 4]: wrong base input, FPK or shader profile")
+        cpumasks = [a for a in args if a.partition("=")[0] == "cpumask"]
+        recovery = e["id"] in ("macos-init-data", "macos-safe-1cpu")
+        profile = [v for v in args if v.partition("=")[0] in ("fyde-ui", "fydetab-wifi", "fydetab-bt", "vmm-hide")]
+        expected_profile = (["fydetab-wifi=0"] if recovery else ["fyde-ui=1"] if e is diag
+                            else ["fyde-ui=1", "fydetab-wifi=5", "fydetab-bt=1", "vmm-hide=bluetoothd"])
+        if profile != expected_profile or "fydetab-usb=5" not in args:
+            raise SystemExit("FATAL [Gate 4]: wrong desktop or radio policy")
+        expected_mask = {"macos-safe-1cpu":"16", "macos-init-data":"31"}.get(e["id"],"255")
+        expected_cpumask = [] if e is diag else ["cpumask=" + expected_mask]
+        if cpumasks != expected_cpumask:
+            raise SystemExit("FATAL [Gate 4]: wrong base cpumask profile")
+        if e is not diag and e["id"] != "macos-init-data" and e.get("confirm_args"):
+            raise SystemExit("FATAL [Gate 4]: unapproved profile choice")
 for e in dual_entries:
     max_len = max(max_len, check_macos_xnu_entry(e, "Payloads-macos27", "dualboot"))
 
 print(
     f"  [PASS Gate 4] unixnu.toml + dualboot-entries.toml verified "
-    f"(version=1, [ui]=oc-like/auto/scale=5/logo=true, MaxRows=29@1600x2560 & 16@2560x1600, "
+    f"(version=1, [ui]=oc-like/auto/scale=5/logo=true, MaxRows=29@1600x2560 & {max_rows_landscape}@2560x1600, "
     f"entries={ids} [{len(entries)}<={max_rows_portrait}], max_args={max_len}/999 bytes)"
 )
 print(f"  [MACOS ESP SHA256] {sha256(payload_img)}")
