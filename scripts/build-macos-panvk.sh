@@ -156,7 +156,14 @@ if [ ! -f "$MESA_OUT/build.ninja" ] || grep -q "HAVE_SECURE_GETENV" "$MESA_OUT/b
 fi
 # Pass -Wl,-undefined,dynamic_lookup ONLY at ninja build/link time (never during meson configure probes)
 export CCC_OVERRIDE_OPTIONS='# +-Wl,-undefined,dynamic_lookup'
-ninja -C "$MESA_OUT" -j"$J" src/panfrost/vulkan/libvulkan_panfrost.dylib
+# Run Meson's regeneration first, then substitute CSF and mempool compile inputs in
+# a private build graph. The iPadOS build uses the same unmodified Mesa checkout.
+ninja -C "$MESA_OUT" build.ninja
+CSF="$MESA_SRC/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c"
+python3 -B "$SCRIPT_DIR/stage-icon-tls.py" "$CSF" "$MESA_OUT/fydetab-csf/panvk_vX_cmd_buffer.c"
+python3 -B "$SCRIPT_DIR/stage-panvk-ninja.py" "$MESA_OUT" "$CSF"
+python3 -B "$SCRIPT_DIR/stage-boot19-graphics.py" "$MESA_OUT" "$MESA_SRC/src/panfrost/vulkan/panvk_mempool.c"
+ninja -C "$MESA_OUT" -f fydetab.ninja -j"$J" src/panfrost/vulkan/libvulkan_panfrost.dylib
 unset CCC_OVERRIDE_OPTIONS
 
 RAW_ICD="$MESA_OUT/src/panfrost/vulkan/libvulkan_panfrost.dylib"

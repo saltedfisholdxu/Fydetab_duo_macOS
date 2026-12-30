@@ -59,10 +59,13 @@ static constexpr const char kMacOsDefaultGrant[] =
     "WindowServer,loginwindow,Dock,Finder,ControlCenter,NotificationCenter,"
     "Setup Assistant,SystemUIServer,SystemSettings,System Settings,WallpaperAgent,Spotlight,"
     "Terminal,Safari,TextEdit,SecurityAgent,iconservicesagent,corebrightnessd,"
-    "MenuBarAgent,Installer Progre,"
-    "talagent,talagentd,MTLCompilerService,com.apple.WebKit.GPU,com.apple.WebKit.WebContent,"
+    "MenuBarAgent,Installer Progress,"
+    "MTLCompilerService,com.apple.WebKit.GPU,com.apple.WebKit.WebContent,"
     "WindowManager,WallpaperImageExtension,WallpaperVideoExtension,WallpaperAerialsExtension,"
-    "Preview,QuickLookUIService,Activity Monitor,replayd,Notes,Calendar,Maps,Photos,Music";
+    "Preview,QuickLookUIService,Activity Monitor,replayd,Notes,Calendar,Maps,Photos,Music,"
+    "TextInputMenuAgent,CursorUIViewService,com.apple.dock.extra,"
+    "Mail,VTDecoderXPCService,Siri AI,avconferenced";
+static_assert(sizeof(kMacOsDefaultGrant) <= 1024, "kMacOsDefaultGrant exceeds grant buffer");
 extern "C" volatile uint64_t fydetab_mali_submits = 0;
 extern "C" volatile uint32_t fydetab_mali_bo_live = 0;
 extern "C" volatile uint64_t fydetab_mali_bo_bytes = 0;
@@ -943,11 +946,12 @@ struct Bo {
   bool pooled;           // its pages are granules of gBoPool (no memory descriptor of its own to free, no cache attributes to give back)
   unsigned *poolIdx;     // the granules it holds (any of the pool's, not necessarily next to each other)
   unsigned poolCount;
+  bool restoreCache;     // only after all private pages have been switched to write-combining
   bool readOnly;         // BO_CREATE_HOST over pages the task maps read-only (a mapped file, a constant segment): the GPU maps them read-only too
   bool hostCopy;         // BO_CREATE_HOST over a file's pages: a copy in pages of its own (md, kva), not a pin of the caller's (see boCreateHost)
 };
-unsigned gBoLive;
-uint64_t gBoContig[2];    // buffer objects of 2 MiB or more: [0] made of one 2 MiB aligned run of physical memory, [1] of whatever pages the allocator had
+volatile unsigned gBoLive;
+volatile uint64_t gBoContig[2];    // buffer objects of 2 MiB or more: [0] made of one 2 MiB aligned run of physical memory, [1] of whatever pages the allocator had
 
 // ---- a pool of 2 MiB aligned physical memory for the big buffer objects, taken once at start. By the time the first client asks for a texture
 // (about 100 s after boot) physical memory is so fragmented that not even one 2 MiB run is left (blk2: every contiguous try failed from 115 s on, the
@@ -957,10 +961,15 @@ uint64_t gBoContig[2];    // buffer objects of 2 MiB or more: [0] made of one 2 
 constexpr size_t kGranule = 0x200000;
 constexpr unsigned kPoolMax = 768;
 struct PoolGranule { IOBufferMemoryDescriptor *md; uint8_t *kva; uint64_t pa; uint8_t used; };
-struct BoPool { PoolGranule *g; unsigned granules, inUse, peak; } gBoPool;
-uint64_t gPoolHits, gPoolMisses;
+struct BoPool { PoolGranule *g; unsigned granules; volatile unsigned inUse, peak; } gBoPool;
+IOLock *gPoolLock;   // leaf lock (ordering: gLock -> gPoolLock, never reversed); guards only gBoPool.g[*].used, inUse, peak
+volatile uint64_t gPoolHits, gPoolMisses;
+unsigned gContigOn = 1;
 
 void boPoolInit() {
+  unsigned v = 1;
+  PE_parse_boot_argn("mali-contig", &v, sizeof v);
+  gContigOn = v ? 1u : 0u;
 #if defined(FYDETAB_MACOS27)
   // macOS 27.3 WindowServer + SecurityAgent + loginwindow keep ~850-900 MiB of live GPU BOs and
   // allocate a 32 MiB transient render target every frame; with 6.5 GiB RAM available, 1280 MiB
@@ -973,8 +982,11 @@ void boPoolInit() {
   unsigned want = mib / 2;
   if (want > kPoolMax) want = kPoolMax;
   if (!want) { printf("mali: buffer pool off\n"); return; }
+  // Clients may allocate outside gLock. Never publish a pool without its own lock.
+  IOLock *lock = IOLockAlloc();
+  if (!lock) { printf("mali: buffer pool off (no lock)\n"); return; }
   PoolGranule *g = IONewZeroData(PoolGranule, want);
-  if (!g) return;
+  if (!g) { IOLockFree(lock); return; }
   unsigned n = 0, fails = 0;
   while (n < want && fails < 8) {
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -990,36 +1002,53 @@ void boPoolInit() {
     g[n++] = PoolGranule{md, kva, pa, 0};
   }
   __asm__ volatile("dsb sy\n\tisb" ::: "memory");
-  if (!n) { IODeleteData(g, PoolGranule, want); printf("mali: buffer pool: no 2 MiB aligned run to be had, big buffers use scattered pages\n"); return; }
+  if (!n) { IOLockFree(lock); IODeleteData(g, PoolGranule, want); printf("mali: buffer pool: no 2 MiB aligned run to be had, big buffers use scattered pages\n"); return; }
+  gPoolLock = lock;
   gBoPool = BoPool{g, n, 0, 0};
   printf("mali: buffer pool: %u granules of 2 MiB (%u MiB) of 2 MiB aligned physical memory\n", n, n * 2);
 }
 
 // `count` free granules (any), marked used and listed in `out`; false if the pool has fewer.
 bool boPoolTake(unsigned count, unsigned *out) {
+  if (!gPoolLock) return false;
+  IOLockLock(gPoolLock);
   BoPool &p = gBoPool;
-  if (!p.g || p.granules - p.inUse < count) return false;
-  unsigned got = 0;
-  for (unsigned i = 0; i < p.granules && got < count; ++i)
-    if (!p.g[i].used) { p.g[i].used = 1; out[got++] = i; }
-  p.inUse += count;
-  if (p.inUse > p.peak) p.peak = p.inUse;
-  return true;
+  bool ok = false;
+  if (p.g && p.granules - p.inUse >= count) {
+    unsigned got = 0;
+    for (unsigned i = 0; i < p.granules && got < count; ++i)
+      if (!p.g[i].used) { p.g[i].used = 1; out[got++] = i; }
+    const unsigned inUse = p.inUse + count;
+    __atomic_store_n(&p.inUse, inUse, __ATOMIC_RELAXED);
+    if (inUse > p.peak) __atomic_store_n(&p.peak, inUse, __ATOMIC_RELAXED);
+    ok = true;
+  }
+  IOLockUnlock(gPoolLock);
+  return ok;
+}
+
+void boPoolReturn(const unsigned *idx, unsigned count) {
+  IOLockLock(gPoolLock);
+  for (unsigned i = 0; i < count; ++i) gBoPool.g[idx[i]].used = 0;
+  __atomic_store_n(&gBoPool.inUse, gBoPool.inUse - count, __ATOMIC_RELAXED);
+  IOLockUnlock(gPoolLock);
 }
 
 void boFree(Bo *bo) {
   if (!bo) return;
-  if (bo->pooled) { for (unsigned i = 0; i < bo->poolCount; ++i) gBoPool.g[bo->poolIdx[i]].used = 0; gBoPool.inUse -= bo->poolCount; IODeleteData(bo->poolIdx, unsigned, bo->poolCount); }
-  if (!bo->host && !bo->pooled) {
-    for (size_t off = 0; bo->pages && off < bo->size; off += 0x1000)
-      if (bo->pages[off >> 12]) pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> 12), 0x2U);
+  // Restore private pages while the descriptor still owns them. Pool granules
+  // retain their cache mode and cannot be reused until the range descriptor is gone.
+  if (bo->restoreCache) {
+    for (size_t off = 0; off < bo->size; off += 0x1000)
+      pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> 12), 0x2U);
     __asm__ volatile("dsb sy\n\tisb" ::: "memory");
   }
   if (bo->host) { (void)bo->host->complete(); bo->host->release(); }
   if (bo->md) { (void)bo->md->complete(); bo->md->release(); }
+  if (bo->pooled) { boPoolReturn(bo->poolIdx, bo->poolCount); IODeleteData(bo->poolIdx, unsigned, bo->poolCount); }
   if (bo->pages) IODeleteData(bo->pages, uint64_t, bo->size >> 12);
   IODelete(bo, Bo, 1);
-  --gBoLive;
+  __atomic_sub_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
 }
 void boRelease(Bo *bo) { if (bo && --bo->refs == 0) boFree(bo); }
 
@@ -1028,14 +1057,13 @@ Bo *boCreate(size_t size, void *owner, bool allowPool = true) {
   if (!size || size > (1ull << 32)) return nullptr;
   Bo *bo = IONewZero(Bo, 1);
   if (!bo) return nullptr;
-  ++gBoLive;
+  __atomic_add_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
   bo->size = size; bo->refs = 1; bo->owner = owner;
   bo->pages = IONewZeroData(uint64_t, size >> 12);
   // A buffer of 2 MiB or more first tries one 2 MiB aligned run of physical memory, which the page table maps as 2 MiB blocks (ctxMapBo): the GPU's
   // translation of a big texture is then a few entries, not one per 4 KiB. Fragmented memory has no such run: the pages the allocator has will do.
   // mali-contig=0 skips the try.
-  static unsigned contigOn = 99;
-  if (contigOn == 99) { unsigned v = 1; PE_parse_boot_argn("mali-contig", &v, sizeof v); contigOn = v ? 1 : 0; }
+  const unsigned contigOn = gContigOn;
   bool prepared = false;
   if (allowPool && bo->pages && contigOn && owner && size >= kGranule && gBoPool.g) {
     const unsigned count = static_cast<unsigned>((size + kGranule - 1) / kGranule);
@@ -1055,16 +1083,17 @@ Bo *boCreate(size_t size, void *owner, bool allowPool = true) {
         bo->pooled = true; bo->poolIdx = idx; bo->poolCount = count;
         __asm__ volatile("dsb sy" ::: "memory");
         IODeleteData(ranges, IOAddressRange, count);
-        ++gPoolHits;
+        __atomic_add_fetch(&gPoolHits, 1ull, __ATOMIC_RELAXED);
         return bo;
       }
       if (bo->md) { bo->md->release(); bo->md = nullptr; }
-      for (unsigned i = 0; i < count; ++i) gBoPool.g[idx[i]].used = 0;
-      gBoPool.inUse -= count;
+      // Fallback may fail before it even obtains a private descriptor.
+      memset(bo->pages, 0, (size >> 12) * sizeof(*bo->pages));
+      boPoolReturn(idx, count);
     }
     if (idx) IODeleteData(idx, unsigned, count);
     if (ranges) IODeleteData(ranges, IOAddressRange, count);
-    ++gPoolMisses;
+    __atomic_add_fetch(&gPoolMisses, 1ull, __ATOMIC_RELAXED);
   }
   if (bo->pages && contigOn && size >= 0x200000 && !gBoPool.g) {
     bo->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -1072,9 +1101,10 @@ Bo *boCreate(size_t size, void *owner, bool allowPool = true) {
         size, 0x000000ffffe00000ULL);
     prepared = bo->md && bo->md->prepare() == kIOReturnSuccess;
     if (bo->md && !prepared) { bo->md->release(); bo->md = nullptr; }
-    ++gBoContig[prepared ? 0 : 1];
-    static unsigned reported;
-    if ((!prepared || size >= 0x1000000) && reported < 40) { ++reported; printf("mali: bo of %lu KiB: %s\n", static_cast<unsigned long>(size >> 10), prepared ? "one aligned run" : "no aligned run, scattered pages"); }
+    __atomic_add_fetch(&gBoContig[prepared ? 0 : 1], 1ull, __ATOMIC_RELAXED);
+    static volatile unsigned reported;
+    if ((!prepared || size >= 0x1000000) && __atomic_fetch_add(&reported, 1u, __ATOMIC_RELAXED) < 40)
+      printf("mali: bo of %lu KiB: %s\n", static_cast<unsigned long>(size >> 10), prepared ? "one aligned run" : "no aligned run, scattered pages");
   }
   if (!bo->md && bo->pages) bo->md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
       kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone) | kIOMapInhibitCache, size, 0x000000fffffff000ULL);
@@ -1093,6 +1123,7 @@ Bo *boCreate(size_t size, void *owner, bool allowPool = true) {
   if (!bo->kva) { boFree(bo); return nullptr; }
   for (size_t off = 0; off < size; off += 0x1000) pmap_set_cache_attributes(static_cast<unsigned int>(bo->pages[off >> 12] >> 12), 0x6U);
   __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+  bo->restoreCache = true;
   memset(bo->kva, 0, size);
   __asm__ volatile("dsb sy" ::: "memory");
   return bo;
@@ -1101,9 +1132,10 @@ Bo *boCreate(size_t size, void *owner, bool allowPool = true) {
 // A buffer object over pages of a user task (VK_EXT_external_memory_host): wired for as long as the BO lives, bound by physical address like
 // the others. The pages keep whatever cache attributes the task's mapping gave them; nothing is zeroed or remapped.
 Bo *boCreateHost(task_t task, uint64_t ptr, uint64_t size, void *owner) {
-  static unsigned reported;   // the first few refusals say why (the userland only learns "not importable")
+  static volatile unsigned reported;   // the first few refusals say why (the userland only learns "not importable")
   auto refuse = [&](const char *why, uint64_t a = 0, uint64_t b = 0) -> Bo * {
-    if (reported < 24) { ++reported; printf("mali: host bo refused: %s (ptr %#llx size %#llx, %#llx %#llx, live bos %d)\n", why, ptr, size, a, b, (int)gBoLive); }
+    if (__atomic_fetch_add(&reported, 1u, __ATOMIC_RELAXED) < 24)
+      printf("mali: host bo refused: %s (ptr %#llx size %#llx, %#llx %#llx, live bos %u)\n", why, ptr, size, a, b, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED));
     return nullptr;
   };
   if (!task || !size || (ptr | size) & 0xfff || size > (1ull << 30) || ptr + size < ptr) return refuse("bad range");
@@ -1123,13 +1155,14 @@ Bo *boCreateHost(task_t task, uint64_t ptr, uint64_t size, void *owner) {
     if (got != size) { boFree(copy); return refuse("a file's pages not read", got, size); }
     __asm__ volatile("dsb sy" ::: "memory");
     copy->hostCopy = true;
-    static unsigned copied;
-    if (copied++ < 16) printf("mali: host bo of %#llx bytes at %#llx is a file's: copied, not pinned (%u so far, live bos %d)\n", size, ptr, copied, (int)gBoLive);
+    static volatile unsigned copied;
+    const unsigned nCopied = __atomic_add_fetch(&copied, 1u, __ATOMIC_RELAXED);
+    if (nCopied <= 16) printf("mali: host bo of %#llx bytes at %#llx is a file's: copied, not pinned (%u so far, live bos %u)\n", size, ptr, nCopied, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED));
     return copy;
   }
   Bo *bo = IONewZero(Bo, 1);
   if (!bo) return refuse("no memory");
-  ++gBoLive;
+  __atomic_add_fetch(&gBoLive, 1u, __ATOMIC_RELAXED);
   bo->size = static_cast<size_t>(size); bo->refs = 1; bo->owner = owner;
   bo->pages = IONewZeroData(uint64_t, bo->size >> 12);
   bo->host = bo->pages ? IOMemoryDescriptor::withAddressRange(ptr, size, static_cast<IOOptionBits>(kIODirectionInOut), task) : nullptr;
@@ -1377,7 +1410,7 @@ bool ctxMapKernelBo(Ctx &c, Bo *bo, uint64_t va, uint64_t leaf) {
 
 void heapFree(Heap &h) {
   if (!h.used) return;
-  for (uint32_t i = 0; i < h.chunkCount; ++i) {
+  for (uint32_t i = 0; h.chunks && h.chunkVa && i < h.chunkCount; ++i) {
     if (!h.chunks[i]) continue;
     vmUnmap(h.ctx->pt, h.chunkVa[i], h.chunks[i]->size);
     boRelease(h.chunks[i]);
@@ -1426,11 +1459,11 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   h.chunks = IONewZero(Bo *, initialChunks);
   h.chunkVa = IONewZeroData(uint64_t, initialChunks);
   h.used = true;
-  if (!h.chunks || !h.chunkVa) { h.chunkCount = initialChunks; heapFree(h); return -1; }
   h.chunkCount = initialChunks;
+  if (!h.chunks || !h.chunkVa) { heapFree(h); return -1; }
   uint64_t previous = 0;
   for (uint32_t i = 0; i < initialChunks; ++i) {
-    Bo *bo = boCreate(chunkSize, nullptr);
+    Bo *bo = boCreate(chunkSize, owner);
     uint64_t va = 0;
     if (bo) {
       va = ctxKernelVaAligned(c, chunkSize, chunkSize >= 0x200000 ? 0x200000 : 0x1000);
@@ -1438,7 +1471,8 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
     }
     if (!bo) { heapFree(h); return -1; }
     h.chunks[i] = bo; h.chunkVa[i] = va;
-    uint64_t *header = reinterpret_cast<uint64_t *>(bo->kva);   // memory comes back zeroed: only the link
+    uint8_t *chunkKva = bo->pooled ? gBoPool.g[bo->poolIdx[0]].kva : bo->kva;
+    uint64_t *header = reinterpret_cast<uint64_t *>(chunkKva);   // memory comes back zeroed: only the link
     if (previous) header[0] = (previous & ~0xfffull) | (chunkSize >> 12);
     previous = va;
   }
@@ -2277,7 +2311,7 @@ void MaliClient::releaseAll() {
   // runs again from free(), so consume the outstanding balance exactly once.
 #if defined(FYDETAB_MACOS27)
   __atomic_sub_fetch(&fydetab_mali_bo_bytes, boLiveBytes, __ATOMIC_RELAXED);
-  __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
+  __atomic_store_n(&fydetab_mali_bo_live, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
 #endif
   boLiveBytes = boHostBytes = 0;
   boLive = 0;
@@ -2472,8 +2506,13 @@ void callStatRecord(uint32_t selector, uint64_t began, uint64_t locked, uint64_t
         lastBind[0] = gBindPages[0]; lastBind[1] = gBindPages[1];
         printf("mali: client mappings so far: %llu pages cached, %llu pages uncached, of them %llu 2 MiB blocks (%llu MiB); buffers of 2 MiB or more: %llu in one aligned run, %llu in scattered pages; pool %u of %u granules in use (peak %u), %llu buffers from it, %llu it had no room for\n",
                static_cast<unsigned long long>(gBindPages[0]), static_cast<unsigned long long>(gBindPages[1]), static_cast<unsigned long long>(gBindBlocks),
-               static_cast<unsigned long long>(gBindBlocks * 2), static_cast<unsigned long long>(gBoContig[0]), static_cast<unsigned long long>(gBoContig[1]), gBoPool.inUse, gBoPool.granules, gBoPool.peak,
-               static_cast<unsigned long long>(gPoolHits), static_cast<unsigned long long>(gPoolMisses));
+               static_cast<unsigned long long>(gBindBlocks * 2),
+               static_cast<unsigned long long>(__atomic_load_n(&gBoContig[0], __ATOMIC_RELAXED)),
+               static_cast<unsigned long long>(__atomic_load_n(&gBoContig[1], __ATOMIC_RELAXED)),
+               __atomic_load_n(&gBoPool.inUse, __ATOMIC_RELAXED), gBoPool.granules,
+               __atomic_load_n(&gBoPool.peak, __ATOMIC_RELAXED),
+               static_cast<unsigned long long>(__atomic_load_n(&gPoolHits, __ATOMIC_RELAXED)),
+               static_cast<unsigned long long>(__atomic_load_n(&gPoolMisses, __ATOMIC_RELAXED)));
       }
     }
   }
@@ -2505,6 +2544,161 @@ IOReturn MaliClient::externalMethod(uint32_t selector, IOExternalMethodArguments
     memcpy(&in, a->structureInput, sizeof in);
     r = fenceWait(in, &out);
     if (r == kIOReturnSuccess) { memcpy(a->structureOutput, &out, sizeof out); outSize = sizeof out; }
+  } else if (selector == MALI_LOG) {
+    // Print outside gLock so userland diagnostics never stall WindowServer submits.
+    mali_log_in i;
+    if (!a->structureInput || a->structureInputSize < sizeof i) return kIOReturnBadArgument;
+    memcpy(&i, a->structureInput, sizeof i);
+    i.text[sizeof i.text - 1] = 0;
+    printf("mali: user: %s\n", i.text);
+    r = kIOReturnSuccess;
+  } else if (selector == MALI_BO_CREATE) {
+    // Allocate/prepare/pmap/zero outside gLock; only install into bos[] under gLock.
+    mali_bo_create_in i;
+    if (!a->structureInput || a->structureInputSize < sizeof i || !a->structureOutput || a->structureOutputSize < sizeof(mali_bo_create_out))
+      return kIOReturnBadArgument;
+    memcpy(&i, a->structureInput, sizeof i);
+    if (!i.size || i.size > (1ull << 32)) return kIOReturnBadArgument;
+    Bo *bo = boCreate(static_cast<size_t>(i.size), this);
+    if (!bo) {
+      r = kIOReturnNoMemory;
+    } else {
+      Bo *toFree = nullptr;
+      mali_bo_create_out o = {};
+      const uint64_t waitStart = cntvct();
+      IOLockLock(gLock);
+      locked = began + (cntvct() - waitStart);
+      if (closed) {
+        toFree = bo;
+        r = kIOReturnNotAttached;
+      } else {
+        const unsigned h = boSlot();
+        if (h == kMaxBoHandles) {
+          static unsigned full;
+          if (full++ < 8) printf("mali: %s: buffer refused: all %u handles in use (live %u, %llu MiB)\n", ownerName, kMaxBoHandles, boLive, (unsigned long long)(boLiveBytes >> 20));
+          toFree = bo;
+          r = kIOReturnNoResources;
+        } else {
+          bos[h] = bo;
+          boAdded(bo);
+          boCreated++;
+          if (bo->size >= (4ull << 20)) {   // what a client's memory is made of: the big ones, by process and handle (the first few dozen)
+            static unsigned big;
+            if (big++ < 32) printf("mali: %s makes buffer %u of %llu KiB (%llu MiB alive now)\n", ownerName, h + 1, (unsigned long long)(bo->size >> 10), (unsigned long long)(boLiveBytes >> 20));
+          }
+          boLiveBytes += bo->size;
+          if (boLiveBytes > boPeakBytes) boPeakBytes = boLiveBytes;
+#if defined(FYDETAB_MACOS27)
+          __atomic_store_n(&fydetab_mali_bo_live, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+          __atomic_add_fetch(&fydetab_mali_bo_bytes, bo->size, __ATOMIC_RELAXED);
+#endif
+          o = {h + 1, 0, bo->size};
+          r = kIOReturnSuccess;
+        }
+      }
+      gpuStallScan();
+      IOLockUnlock(gLock);
+      if (toFree) {
+        boFree(toFree);
+#if defined(FYDETAB_MACOS27)
+        __atomic_store_n(&fydetab_mali_bo_live, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+#endif
+      } else if (r == kIOReturnSuccess) {
+        memcpy(a->structureOutput, &o, sizeof o);
+        outSize = sizeof o;
+      }
+    }
+  } else if (selector == MALI_BO_CREATE_HOST) {
+    // Wire/copy/flush caller pages outside gLock; only install into bos[] under gLock.
+    mali_bo_create_host_in i;
+    if (!a->structureInput || a->structureInputSize < sizeof i || !a->structureOutput || a->structureOutputSize < sizeof(mali_bo_create_out))
+      return kIOReturnBadArgument;
+    memcpy(&i, a->structureInput, sizeof i);
+    if (!i.size || (i.ptr | i.size) & 0xfff || i.size > (1ull << 30) || i.ptr + i.size < i.ptr) {
+      printf("mali: host bo refused by the call: ptr %#llx size %#llx\n", (unsigned long long)i.ptr, (unsigned long long)i.size);
+      return kIOReturnBadArgument;
+    }
+    Bo *bo = boCreateHost(ownerTask, i.ptr, i.size, this);
+    if (!bo) {
+      r = kIOReturnNoMemory;
+    } else {
+      Bo *toFree = nullptr;
+      mali_bo_create_out o = {};
+      const uint64_t waitStart = cntvct();
+      IOLockLock(gLock);
+      locked = began + (cntvct() - waitStart);
+      if (closed) {
+        toFree = bo;
+        r = kIOReturnNotAttached;
+      } else {
+        const unsigned h = boSlot();
+        if (h == kMaxBoHandles) {
+          printf("mali: host bo refused: all %u handles in use\n", (unsigned)kMaxBoHandles);
+          toFree = bo;
+          r = kIOReturnNoResources;
+        } else {
+          bos[h] = bo;
+          boAdded(bo);
+          boHostBytes += bo->size;
+#if defined(FYDETAB_MACOS27)
+          __atomic_store_n(&fydetab_mali_bo_live, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+          static unsigned hostShown = 0;
+          if (hostShown < 6) {
+            ++hostShown;
+            printf("mali: host bo #%u %s h=%u ptr=%#llx sz=%llu KiB%s\n", hostShown, ownerName, h + 1,
+                   static_cast<unsigned long long>(i.ptr), static_cast<unsigned long long>(bo->size >> 10),
+                   bo->readOnly ? " ro" : "");
+          }
+#endif
+          o = {h + 1, 0, bo->size};
+          r = kIOReturnSuccess;
+        }
+      }
+      gpuStallScan();
+      IOLockUnlock(gLock);
+      if (toFree) {
+        boFree(toFree);
+#if defined(FYDETAB_MACOS27)
+        __atomic_store_n(&fydetab_mali_bo_live, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+#endif
+      } else if (r == kIOReturnSuccess) {
+        memcpy(a->structureOutput, &o, sizeof o);
+        outSize = sizeof o;
+      }
+    }
+  } else if (selector == MALI_BO_DESTROY) {
+    // Unlink handle and drop final ref under gLock; run pmap/descriptor teardown outside gLock.
+    mali_bo_destroy_in i;
+    if (!a->structureInput || a->structureInputSize < sizeof i) return kIOReturnBadArgument;
+    memcpy(&i, a->structureInput, sizeof i);
+    Bo *toFree = nullptr;
+    IOLockLock(gLock);
+    locked = cntvct();
+    if (closed) {
+      r = kIOReturnNotAttached;
+    } else if (Bo *bo = boFor(i.handle)) {
+      if (bo->host || bo->hostCopy) {
+        boHostBytes -= bo->size;
+      } else {
+        boLiveBytes -= bo->size;
+#if defined(FYDETAB_MACOS27)
+        __atomic_sub_fetch(&fydetab_mali_bo_bytes, bo->size, __ATOMIC_RELAXED);
+#endif
+      }
+      bos[i.handle - 1] = nullptr;
+      if (i.handle - 1 < boScan) boScan = i.handle - 1;
+      boRemoved(bo);
+      if (--bo->refs == 0) toFree = bo;
+      r = kIOReturnSuccess;
+    } else {
+      r = kIOReturnBadArgument;
+    }
+    gpuStallScan();
+    IOLockUnlock(gLock);
+    if (toFree) boFree(toFree);
+#if defined(FYDETAB_MACOS27)
+    __atomic_store_n(&fydetab_mali_bo_live, __atomic_load_n(&gBoLive, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+#endif
   } else {
     IOLockLock(gLock);
     locked = cntvct();
@@ -2559,88 +2753,6 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
       for (unsigned g = 0; g < kMaxGroupObjs; ++g)
         if (gGroup[g].used && gGroup[g].ctx == c) return kIOReturnBusy;
       ctxDestroy(c);
-      return kIOReturnSuccess;
-    }
-    case MALI_BO_CREATE: {
-      NEED_IN(mali_bo_create_in, i);
-      if (!i.size || i.size > (1ull << 32)) return kIOReturnBadArgument;
-      const unsigned h = boSlot();
-      if (h == kMaxBoHandles) {
-        static unsigned full;
-        if (full++ < 8) printf("mali: %s: buffer refused: all %u handles in use (live %u, %llu MiB)\n", ownerName, kMaxBoHandles, boLive, (unsigned long long)(boLiveBytes >> 20));
-        return kIOReturnNoResources;
-      }
-      Bo *bo = boCreate(static_cast<size_t>(i.size), this);
-      if (!bo) return kIOReturnNoMemory;
-      bos[h] = bo;
-      boAdded(bo);
-      boCreated++;
-      if (bo->size >= (4ull << 20)) {   // what a client's memory is made of: the big ones, by process and handle (the first few dozen)
-        static unsigned big;
-        if (big++ < 32) printf("mali: %s makes buffer %u of %llu KiB (%llu MiB alive now)\n", ownerName, h + 1, (unsigned long long)(bo->size >> 10), (unsigned long long)(boLiveBytes >> 20));
-      }
-      boLiveBytes += bo->size;
-      if (boLiveBytes > boPeakBytes) boPeakBytes = boLiveBytes;
-#if defined(FYDETAB_MACOS27)
-      __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
-      __atomic_add_fetch(&fydetab_mali_bo_bytes, bo->size, __ATOMIC_RELAXED);
-#endif
-      mali_bo_create_out o = {h + 1, 0, bo->size};
-      PUT_OUT(mali_bo_create_out, o);
-      return kIOReturnSuccess;
-    }
-    case MALI_LOG: {
-      NEED_IN(mali_log_in, i);
-      i.text[sizeof i.text - 1] = 0;
-      printf("mali: user: %s\n", i.text);
-      return kIOReturnSuccess;
-    }
-    case MALI_BO_CREATE_HOST: {
-      NEED_IN(mali_bo_create_host_in, i);
-      const unsigned h = boSlot();
-      if (h == kMaxBoHandles) { printf("mali: host bo refused: all %u handles in use\n", (unsigned)kMaxBoHandles); return kIOReturnNoResources; }
-      if (!i.size || (i.ptr | i.size) & 0xfff || i.size > (1ull << 30)) {
-        printf("mali: host bo refused by the call: ptr %#llx size %#llx\n", (unsigned long long)i.ptr, (unsigned long long)i.size);
-        return kIOReturnBadArgument;
-      }
-      Bo *bo = boCreateHost(ownerTask, i.ptr, i.size, this);
-      if (!bo) return kIOReturnNoMemory;
-      bos[h] = bo;
-      boAdded(bo);
-      boHostBytes += bo->size;
-#if defined(FYDETAB_MACOS27)
-      __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
-      static unsigned hostShown = 0;
-      if (hostShown < 6) {
-        ++hostShown;
-        printf("mali: host bo #%u %s h=%u ptr=%#llx sz=%llu KiB%s\n", hostShown, ownerName, h + 1,
-               static_cast<unsigned long long>(i.ptr), static_cast<unsigned long long>(bo->size >> 10),
-               bo->readOnly ? " ro" : "");
-      }
-#endif
-      mali_bo_create_out o = {h + 1, 0, bo->size};
-      PUT_OUT(mali_bo_create_out, o);
-      return kIOReturnSuccess;
-    }
-    case MALI_BO_DESTROY: {
-      NEED_IN(mali_bo_destroy_in, i);
-      Bo *bo = boFor(i.handle);
-      if (!bo) return kIOReturnBadArgument;
-      if (bo->host || bo->hostCopy) {
-        boHostBytes -= bo->size;
-      } else {
-        boLiveBytes -= bo->size;
-#if defined(FYDETAB_MACOS27)
-        __atomic_sub_fetch(&fydetab_mali_bo_bytes, bo->size, __ATOMIC_RELAXED);
-#endif
-      }
-      bos[i.handle - 1] = nullptr;
-      if (i.handle - 1 < boScan) boScan = i.handle - 1;
-      boRemoved(bo);
-      boRelease(bo);
-#if defined(FYDETAB_MACOS27)
-      __atomic_store_n(&fydetab_mali_bo_live, gBoLive, __ATOMIC_RELAXED);
-#endif
       return kIOReturnSuccess;
     }
     case MALI_VM_BIND: {
@@ -2761,7 +2873,7 @@ constexpr uint64_t kUcDataVa = 0x30000000ULL;   // the 1 MiB buffer must not run
 
 bool m3b() {
   printf("mali: m3b: the user client, driven from the kernel\n");
-  const unsigned boBefore = gBoLive;
+  const unsigned boBefore = __atomic_load_n(&gBoLive, __ATOMIC_RELAXED);
   bool ok = true;
   IOUserClient *a = nullptr, *b = nullptr;
   if (gService->newUserClient(kernel_task, nullptr, 0, &a) != kIOReturnSuccess || gService->newUserClient(kernel_task, nullptr, 1, &b) != kIOReturnSuccess || !a || !b) {
@@ -2893,10 +3005,10 @@ out:
   a->release();
   b->clientClose();
   b->release();
-  bool clean = gBoLive == boBefore;
+  bool clean = __atomic_load_n(&gBoLive, __ATOMIC_RELAXED) == boBefore;
   for (unsigned g = 0; g < kMaxGroupObjs; ++g) clean = clean && !gGroup[g].used;
   for (unsigned i = 0; i < kMaxCtx; ++i) clean = clean && !gCtx[i].used;
-  printf("mali: m3b: both connections closed (%#x): groups, address spaces and buffers all gone: %s (live buffers %u, wanted %u)\n", r, clean ? "yes" : "NO", gBoLive, boBefore);
+  printf("mali: m3b: both connections closed (%#x): groups, address spaces and buffers all gone: %s (live buffers %u, wanted %u)\n", r, clean ? "yes" : "NO", __atomic_load_n(&gBoLive, __ATOMIC_RELAXED), boBefore);
   ok = ok && clean;
   printf("mali: m3b %s\n", ok ? "PASSED: the user client creates, binds, submits, waits, refuses strangers and cleans up after a closed connection" : "FAILED");
   return ok;
@@ -2927,7 +3039,7 @@ IOService *gAccelerator;
 
 void publishAccelerator() {
   char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice";
-  char grant[768];
+  char grant[1024];
   strlcpy(grant, kMacOsDefaultGrant, sizeof grant);
   PE_parse_boot_argn("mali-plugin", plugin, sizeof plugin);
   PE_parse_boot_argn("mali-plugin-grant", grant, sizeof grant);
@@ -2962,7 +3074,7 @@ void publishAccelerator() {
 }
 
 void serviceRegister() {
-  char grant[768];
+  char grant[1024];
   strlcpy(grant, kMacOsDefaultGrant, sizeof grant);
   PE_parse_boot_argn("mali-grant", grant, sizeof grant);
   gService->setProperty("NativeSandboxGrantProcess", grant);
