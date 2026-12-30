@@ -154,6 +154,22 @@ build_cxx_bundle(
     ['-DFYDETAB_MACOS27=1', '-Wno-overloaded-virtual', '-Wno-unused-function'],
 )
 
+# Bluetooth is linked independently of the Wi-Fi NIC. Validate the local
+# controller firmware before generating a header in the build tree only.
+bt_dir = DEVICE / "package/FydetabBluetooth"
+bt_out = ROOT / "build/fydetab-bluetooth"
+bt_out.mkdir(parents=True, exist_ok=True)
+fw_dir = Path(os.environ.get("FYDETAB_FW_DIR", fw_path.parent))
+subprocess.run([sys.executable, str(DEVICE / "scripts/stage-fydetab-bluetooth.py"),
+                str(fw_dir / "BCM4362A2.hcd"), str(bt_out / "FydetabBcm4362.h")], check=True)
+bsd_recipe = ROOT / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_sysctl.o.json"
+bsd_rec = json.loads(bsd_recipe.read_text().strip().rstrip(","))
+bt_flags = ["-I", str(bt_dir), "-I", str(bt_out)]
+bt_objs = [bt_out / "FydetabBluetooth.o", bt_out / "FydetabBluetoothTty.o"]
+compile_unit(cxx_rec, bt_dir / "FydetabBluetooth.cpp", bt_objs[0], bt_flags, bt_out)
+compile_unit(bsd_rec, bt_dir / "FydetabBluetoothTty.c", bt_objs[1], bt_flags, bt_out)
+make_archive(bt_out, "libFydetabBluetooth.a", bt_objs)
+
 # 7. LinkStubs
 stubs_out = ROOT / 'build/link-stubs'
 stubs_out.mkdir(parents=True, exist_ok=True)

@@ -50,4 +50,4 @@ CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_SHENG_PMGR=n
 CONFIG_XNU_BOOT_PROGRESS=n
 
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/fydetab-swpac/libFydetabSwPac.a -Wl,-force_load,{tree}/build/fydetab-usb/libFydetabUsb.a -Wl,-force_load,{tree}/build/fydetab-power/libFydetabPower.a -Wl,-force_load,{tree}/build/fydetab-vop-direct/libFydetabVopDirect.a -Wl,-force_load,{tree}/build/fydetab-audio/libFydetabAudio.a -Wl,-force_load,{tree}/build/rk3588-dvfs/libRk3588Dvfs.a -Wl,-force_load,{tree}/build/fydetab-mali/libFydetabMali.a {tree}/build/link-stubs/libLinkStubs.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/fydetab-swpac/libFydetabSwPac.a -Wl,-force_load,{tree}/build/fydetab-usb/libFydetabUsb.a -Wl,-force_load,{tree}/build/fydetab-power/libFydetabPower.a -Wl,-force_load,{tree}/build/fydetab-bluetooth/libFydetabBluetooth.a -Wl,-force_load,{tree}/build/fydetab-vop-direct/libFydetabVopDirect.a -Wl,-force_load,{tree}/build/fydetab-audio/libFydetabAudio.a -Wl,-force_load,{tree}/build/rk3588-dvfs/libRk3588Dvfs.a -Wl,-force_load,{tree}/build/fydetab-mali/libFydetabMali.a {tree}/build/link-stubs/libLinkStubs.a"

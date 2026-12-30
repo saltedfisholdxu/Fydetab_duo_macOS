@@ -23,6 +23,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include "Hym8563Clkout.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
@@ -1490,6 +1491,13 @@ extern "C" void fydetab_rtc_early_init(void) {
   if (!enabled) return;
   gRtcRegistered = true;
   initHardwareClocksAndMux(false, false, true);
+  // Prepare the shared radio clock before starting the other I2C6 clients.
+  // A bus error must not prevent timekeeping or the UART probe.
+  char btMode[8] = {};
+  if (PE_parse_boot_arg_str("fydetab-bt", btMode, sizeof(btMode))) {
+    if (const char *state = fydetab_power::prepareBtClkout(btMode, gI2c6, kAddrRtc))
+      printf("fydetab-bt: HYM8563 CLKOUT %s\n", state);
+  }
   if (&armdt_platform_clock_register) {
     armdt_platform_clock_register(hym8563Read, hym8563Write);
   }
