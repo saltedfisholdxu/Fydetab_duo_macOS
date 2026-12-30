@@ -29,6 +29,7 @@ extern int pmap_valid_page(uint32_t pn) __attribute__((weak_import));
 uintptr_t phystokv(uint64_t pa);
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 int proc_selfpid(void);
+uint64_t fydetab_swpac_main_header(void);
 void proc_selfname(char *buf, int size);
 int pipa_swpac_pa_is_cs_ready(uint64_t pa) __attribute__((weak_import));
 int snprintf(char *, unsigned long, const char *, ...);
@@ -51,6 +52,7 @@ volatile uint32_t gFaultBounds       = 0u;
 volatile uint32_t gFaultCs           = 0u;
 volatile uint32_t gFaultAlias        = 0u;
 volatile uint32_t gStandalonePatched = 0u;
+volatile uint32_t gHeaderSkips = 0u;
 swpac_patcher_stats_t gStats = {};
 
 // Lock-free hardware VA -> PA translation via ARM64 `AT S1E0R` / `AT S1E1R` + `PAR_EL1`.
@@ -262,8 +264,9 @@ void noteBlockedVaLo(void) {
 
 void formatRow() {
     snprintf(native_swpac_patcher_row, sizeof(native_swpac_patcher_row),
-             "en=%u tot=%u ui=%u ret=%u br=%u blr=%u nop=%u ldr=%u lrc=%u ps=%u blk=%u:%s ref(op=%u c=%u f=%u[%u/%u/%u/%u])",
+             "en=%u tot=%u ui=%u hdr=%u ret=%u br=%u blr=%u nop=%u ldr=%u lrc=%u ps=%u blk=%u:%s ref(op=%u c=%u f=%u[%u/%u/%u/%u])",
              gPatcherEnabled, gStats.patched_total, gStandalonePatched,
+             __atomic_load_n(&gHeaderSkips, __ATOMIC_RELAXED),
              gStats.patched_ret, gStats.patched_br, gStats.patched_blr,
              gStats.patched_nop, gStats.patched_ldraa, gStats.patched_ldapr,
              gStats.patched_pstate,
@@ -365,7 +368,7 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
 
     // Allow EL0 Tier 2 patching on uncompressed dyld_shared_cache [0x180000000, 0x380000000).
     // Keep standalone 64-bit Mach-O executables [0x100000000, 0x180000000) strictly opt-in:
-    //   sw-pac-standalone=0       -> disabled (default; avoids launchd/xpcproxy spawn loop in boot_id=1b7f472b)
+    //   sw-pac-standalone=0       -> restricted UI allowlist (default)
     //   sw-pac-standalone=1       -> allow all PIDs >= 25 (legacy opt-in)
     //   sw-pac-standalone=<N>=2+  -> per-trap PID floor (e.g. 160 skips launchd/xpcproxy/amfid while patching WindowServer+)
     uint32_t standaloneCfg = __atomic_load_n(&gStandaloneEnabled, __ATOMIC_ACQUIRE);
@@ -374,13 +377,17 @@ extern "C" int pipa_swpac_try_patch(uint64_t va, uint32_t orig_insn,
         if (standaloneCfg == 1u) {
             allowStandalone = 1;
         } else if (standaloneCfg == 0u) {
-            // Default safe mode: allow ONLY verified long-lived UI/compositor processes (WindowServer,
-            // Dock, Finder, ControlCenter, Safari, etc.); strictly excludes launchd/xpcproxy/amfid.
             if (isSafeStandaloneUiProcess()) {
                 allowStandalone = 1;
             }
         } else if (standaloneCfg < 999999u && proc_selfpid() >= static_cast<int>(standaloneCfg)) {
             allowStandalone = 1;
+        }
+        // Shared by single-word and same-page batch modes. Apply even when
+        // cs-relax is on, before translating the VA or taking a writable alias.
+        if (allowStandalone && !swpac_patcher_standalone_body(va, fydetab_swpac_main_header())) {
+            __atomic_fetch_add(&gHeaderSkips, 1u, __ATOMIC_RELAXED);
+            return SWPAC_PATCH_ERR_DISABLED;
         }
     }
     if (!is_el1 && !swpac_patcher_el0_va_allowed(va, allowStandalone)) {

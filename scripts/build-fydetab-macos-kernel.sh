@@ -82,6 +82,23 @@ if [[ ! -f "$RAW_KERNEL" ]]; then
   exit 1
 fi
 
+# Guard against a stale genassym after changing the thread stack size.
+XNU_OBJ="${RAW_KERNEL%/kernel/*}/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
+ASSYM="$XNU_OBJ/osfmk/DEVELOPMENT/assym.s"
+if ! grep -qx 0 "$XNU_OBJ/.page-size-mode"; then
+  echo "ERROR: the Fydetab macOS stack layout requires 4 KiB pages" >&2
+  exit 1
+fi
+for define in KERNEL_STACK_SIZE KERNEL_STACK_SIZE_NUM INTSTACK_SIZE EXCEPSTACK_SIZE; do
+  expected=16384
+  if [[ "$define" == KERNEL_STACK_SIZE* ]]; then expected=32768; fi
+  if ! grep -Eq "^#define[[:space:]]+$define[[:space:]]+$expected[[:space:]]*$" "$ASSYM"; then
+    echo "ERROR: expected $define=$expected in $ASSYM" >&2
+    exit 1
+  fi
+done
+echo "PASS: thread stack 32 KiB, interrupt and exception stacks 16 KiB"
+
 echo "== [3/4] Tier-1 offline SW-PAC rewrite (ARMv8.2-A no-PAC) =="
 python3 "$DEVICE_DIR/scripts/rewrite-arm64e-pac.py" \
   "$RAW_KERNEL" -o "$SWPAC_KERNEL" --verify --stats

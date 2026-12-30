@@ -99,11 +99,23 @@ extern "C" {
 #define SWPAC_PAR_ATTR_NORMAL_MASK      0xf0u  // Device memory has ATTR[7:4] == 0
 
 // EL0 Tier-2 VA regions (64-bit macOS arm64e):
-//   - Standalone Mach-O executables: [0x100000000, 0x180000000) (safe with 08-decmpfs + cs_ready)
+//   - Standalone Mach-O executables: [0x100000000, 0x180000000) (subject to the main-header guard below)
 //   - Uncompressed dyld_shared_cache: [0x180000000, 0x380000000) (8 GiB macOS 27 arm64e shared region)
 #define SWPAC_EL0_STANDALONE_MIN        0x100000000ULL
 #define SWPAC_EL0_SHARED_CACHE_MIN      0x180000000ULL
 #define SWPAC_EL0_SHARED_CACHE_MAX      0x380000000ULL
+
+// parse_machfile validates entire 4 KiB pages containing the header and
+// load commands on every exec. Keep their UBC bytes pristine, including
+// any executable instructions sharing the last page. The 26C5035r audit
+// of 27 UI executables found at most 0x6000 bytes after rounding. Protect
+// the first 64 KiB of the slid main image, not a fixed unslid VA or file
+// offset. Recheck this bound for other releases. Unknown bases fail closed.
+static inline int swpac_patcher_standalone_body(uint64_t va, uint64_t header) {
+    return header >= SWPAC_EL0_STANDALONE_MIN && header < SWPAC_EL0_SHARED_CACHE_MIN &&
+           (header & 0xfffULL) == 0 && va >= header + 0x10000ULL &&
+           va < SWPAC_EL0_SHARED_CACHE_MIN;
+}
 
 static inline int swpac_patcher_el0_va_allowed(uint64_t va, int allow_standalone) {
     if (va >= SWPAC_EL0_SHARED_CACHE_MIN && va < SWPAC_EL0_SHARED_CACHE_MAX) {

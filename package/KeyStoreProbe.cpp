@@ -220,10 +220,11 @@ int native_aks_per_user_not_found(void) { return -1; }
 int native_aks_soft_screen_lock(void) { return -1; }
 
 static void native_keyevents_probe(void) {
-    unsigned enabled = 0, original = 0;
+    unsigned enabled = 0, original = 0, persist = 0;
     if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 || native_keyevents_stage) return;
     native_keyevents_stage = 1;
     PE_parse_boot_argn("offline-keystore", &original, sizeof(original));
+    PE_parse_boot_argn("sheng-data-persist", &persist, sizeof(persist));
     native_keyevents_status = kIOReturnNotPermitted;
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (!chosen) { native_keyevents_status = kIOReturnNoDevice; return; }
@@ -231,7 +232,7 @@ static void native_keyevents_probe(void) {
     uint32_t ephemeral = 0;
     if (data && data->getLength() == sizeof(ephemeral)) memcpy(&ephemeral, data->getBytesNoCopy(), sizeof(ephemeral));
     OSSafeReleaseNULL(chosen);
-    if (ephemeral != 1 || original) return;
+    if ((ephemeral != 1 && persist == 0) || original) return;
     const OSSymbol *name = OSSymbol::withCString("AppleKeyStore");
     const bool absent = name && !OSMetaClass::getMetaClassWithName(name);
     OSSafeReleaseNULL(name);

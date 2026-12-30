@@ -1,0 +1,66 @@
+--- a/bsd/kern/tty_dev.c
++++ b/bsd/kern/tty_dev.c
+@@ -618,6 +618,39 @@
+ 	return 0;
+ }
+ 
++/* First successful PTY master payload read per UI process, after releasing
++ * the tty lock. No byte counts, control packets, contents or input events. */
++static __attribute__((noinline)) void
++fydetab_pty_ready(void)
++{
++	proc_t p = current_proc();
++	const char *name;
++	if (strncmp(p->p_name, "Terminal", sizeof(p->p_name)) == 0) {
++		name = "Terminal";
++	} else if (strncmp(p->p_name, "Fydetab", sizeof(p->p_name)) == 0) {
++		name = "Fydetab";
++	} else {
++		return;
++	}
++
++	static pid_t seen[8];
++	const pid_t pid = proc_getpid(p);
++	if (pid <= 0) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); ++i) {
++		pid_t prev = __atomic_load_n(&seen[i], __ATOMIC_RELAXED);
++		if (prev == 0 && __atomic_compare_exchange_n(&seen[i], &prev, pid, 0,
++		    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++			printf("fydetab: pty-data %s[%d]\n", name, pid);
++			return;
++		}
++		if (prev == pid) {
++			return;
++		}
++	}
++}
++
+ __private_extern__ int
+ ptcread(dev_t dev, struct uio *uio, int flag)
+ {
+@@ -625,6 +658,7 @@
+ 	struct tty *tp;
+ 	char buf[BUFSIZ];
+ 	int error = 0, cc;
++	bool fyde_payload = false;
+ 
+ 	if (pti == NULL) {
+ 		return ENXIO;
+@@ -702,11 +736,15 @@
+ 			break;
+ 		}
+ 		error = uiomove(buf, cc, uio);
++		fyde_payload = (error == 0);
+ 	}
+ 	(*linesw[tp->t_line].l_start)(tp);
+ 
+ out:
+ 	tty_unlock(tp);
++	if (fyde_payload && !error) {
++		fydetab_pty_ready();
++	}
+ 
+ 	return error;
+ }

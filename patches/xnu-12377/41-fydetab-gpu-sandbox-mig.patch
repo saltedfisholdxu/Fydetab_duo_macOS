@@ -1,0 +1,181 @@
+Allow sandboxed macOS Metal clients (e.g. Mail, VTDecoderXPCService,
+com.apple.WebKit.GPU, Siri AI, avconferenced) on NativeSandboxGrantProcess
+services (MaliService / AGXAccelerator) to pass per-task MIG kobject filtering:
+  1. IOConnectMapMemory64 / IOConnectUnmapMemory64 (MIG 2863/2864, 2819/2853)
+     on granted IOUserClients (fixes VK_ERROR_OUT_OF_HOST_MEMORY in PanVK).
+  2. Self-task mach_vm_* / vm_* introspection & mapping RPCs (strictly curtask
+     only, needed for IOSurface import and non-coherent Mali dcache flush).
+  3. Read-only CTL_HW/{HW_PAGESIZE,HW_MEMSIZE} sysctl queries (fixes
+     getpagesize()=-1 rejecting IOSurfaces in sandboxed Metal/WebKit clients).
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4406,6 +4406,23 @@
+ 	return false;
+ }
+ 
++extern "C" boolean_t fydetab_gpu_connect_granted_and_release(io_object_t obj);
++
++extern "C" boolean_t
++fydetab_gpu_connect_granted_and_release(io_object_t obj)
++{
++	boolean_t granted = FALSE;
++	if (obj) {
++		IOUserClient *uc = OSDynamicCast(IOUserClient, (OSObject *)obj);
++		IOService *prov = uc ? uc->getProvider() : nullptr;
++		if (prov && native_sandbox_grant(prov)) {
++			granted = TRUE;
++		}
++		iokit_remove_connect_reference(obj);
++	}
++	return granted;
++}
++
+ kern_return_t
+ is_io_service_open_extended(
+ 	io_object_t _service,
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -125,6 +125,27 @@
+ 	return iokit_lookup_io_object(port, IKOT_IOKIT_CONNECT);
+ }
+ 
++extern boolean_t fydetab_gpu_connect_granted_and_release(io_object_t obj);
++boolean_t fydetab_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++
++boolean_t
++fydetab_kobj_map_grant(
++	ipc_port_t      port,
++	mach_msg_id_t   msgh_id)
++{
++	if (port == IP_NULL || ip_type(port) != IKOT_IOKIT_CONNECT) {
++		return FALSE;
++	}
++	if (msgh_id != 2863 && msgh_id != 2864 && msgh_id != 2819 && msgh_id != 2853) {
++		return FALSE;
++	}
++	io_object_t obj = iokit_lookup_connect_port(port);
++	if (!obj) {
++		return FALSE;
++	}
++	return fydetab_gpu_connect_granted_and_release(obj);
++}
++
+ MIGEXTERN io_object_t
+ iokit_lookup_ident_port(ipc_port_t port)
+ {
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -454,9 +454,54 @@
+  *	Conditions:
+  *		Nothing locked.
+  */
++#if CONFIG_MACF
++extern boolean_t fydetab_kobj_map_grant(ipc_port_t port, mach_msg_id_t msgh_id);
++extern void proc_selfname(char *buf, int size);
++
++static boolean_t
++fydetab_self_vm_kobj_grant(ipc_port_t port, task_t curtask, int msgh_id)
++{
++	if (port == IP_NULL || curtask == TASK_NULL) {
++		return FALSE;
++	}
++	switch (msgh_id) {
++	case 3802: /* vm_deallocate */
++	case 3804: /* vm_inherit */
++	case 3809: /* vm_read_overwrite */
++	case 3822: /* vm_region_recurse_64 */
++	case 3824: /* vm_region_64 */
++	case 4801: /* mach_vm_deallocate_external */
++	case 4803: /* mach_vm_inherit */
++	case 4808: /* mach_vm_read_overwrite */
++	case 4813: /* mach_vm_remap_external */
++	case 4815: /* mach_vm_region_recurse */
++	case 4816: /* mach_vm_region */
++	case 4821: /* mach_vm_remap_new_external */
++	case 4822: /* mach_vm_deferred_reclamation_buffer_allocate */
++	case 4823: /* mach_vm_deferred_reclamation_buffer_flush */
++	case 4825: /* mach_vm_range_create */
++	case 4826: /* mach_vm_deferred_reclamation_buffer_resize */
++		break;
++	default:
++		return FALSE;
++	}
++	boolean_t ok = FALSE;
++	ip_mq_lock(port);
++	if (ip_active(port)) {
++		ipc_kobject_type_t kotype = ip_type(port);
++		if ((kotype == IKOT_TASK_CONTROL || kotype == IKOT_TASK_READ) &&
++		    ipc_kobject_get_locked(port, kotype) == (ipc_kobject_t)curtask) {
++			ok = TRUE;
++		}
++	}
++	ip_mq_unlock(port);
++	return ok;
++}
++#endif /* CONFIG_MACF */
++
+ static kern_return_t
+ ipc_kobject_server_internal(
+-	__unused ipc_port_t port,
++	ipc_port_t port,
+ 	ipc_kmsg_t          request,
+ 	ipc_kmsg_t          *replyp)
+ {
+@@ -566,12 +611,37 @@
+ 	if (filter_mask != NULL &&
+ 	    (idx == KOBJ_IDX_NOT_SET || !bitstr_test(filter_mask, idx)) &&
+ 	    mac_task_kobj_msg_evaluate != NULL) {
+-		/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
+-		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+-		    request_msgh_id, idx);
+-		if (kr != KERN_SUCCESS) {
+-			ipc_kobject_set_reply_error_status(reply, kr);
+-			goto skip_kobjcall;
++		if (fydetab_kobj_map_grant(port, request_msgh_id)) {
++			static unsigned map_grant_logged;
++			if (map_grant_logged < 16) {
++				char pname[17] = { 0 };
++				proc_selfname(pname, sizeof(pname));
++				map_grant_logged++;
++				printf("fydetab: kobj grant %s msgid=%d\n", pname, request_msgh_id);
++			}
++		} else if (fydetab_self_vm_kobj_grant(port, curtask, request_msgh_id)) {
++			/* Self-task mach_vm_* / vm_* introspection & mapping for sandboxed Metal clients. */
++		} else {
++			/* No index registered by Sandbox, or not in filter mask: evaluate policy. */
++			kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
++			    request_msgh_id, idx);
++			if (kr != KERN_SUCCESS) {
++				static unsigned kobj_deny_logged;
++				if (kobj_deny_logged < 32) {
++					char pname[17] = { 0 };
++					proc_selfname(pname, sizeof(pname));
++					if (strncmp(pname, "com.apple.WebKit", 16) == 0 ||
++					    strcmp(pname, "Mail") == 0 ||
++					    strncmp(pname, "VTDecoderXPCServ", 16) == 0 ||
++					    strcmp(pname, "MenuBarAgent") == 0 ||
++					    strcmp(pname, "ControlCenter") == 0) {
++						kobj_deny_logged++;
++						printf("fydetab: kobj deny %s msgid=%d kr=%#x\n", pname, request_msgh_id, kr);
++					}
++				}
++				ipc_kobject_set_reply_error_status(reply, kr);
++				goto skip_kobjcall;
++			}
+ 		}
+ 	}
+ #endif /* CONFIG_MACF */
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1957,7 +1957,9 @@
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
+ #if CONFIG_MACF
+-	if (!from_kernel) {
++	if (!from_kernel &&
++	    !(req->newptr == USER_ADDR_NULL && namelen >= 2 && name[0] == CTL_HW &&
++	    (name[1] == HW_PAGESIZE || name[1] == HW_MEMSIZE))) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,

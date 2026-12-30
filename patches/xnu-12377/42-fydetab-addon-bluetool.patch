@@ -1,0 +1,25 @@
+macOS: allow NGPUADD2 to install /private/etc/bluetool/* marker files before launchd starts.
+
+Stock macOS 27.3 (26C5035r) BlueTool (0x10000e1b4..0x10000e754) requires
+transport-encoding == 3 for UART /dev/cu.BLTH and checks
+stat("/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate") before trying to
+re-flash Apple Broadcom firmware over /dev/cu.BLTH at 3 Mbps (which would
+clobber the BCM4362A2 RAM firmware already downloaded by FydetabBluetooth).
+
+Allow the narrow prefix "private/etc/bluetool/" alongside "Library/" and
+"Applications/" in native_gpu_addon_install() so the marker files are written
+to the writable Data volume under /private/etc/bluetool/ before PID 1 starts,
+with zero race against com.apple.BlueTool.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8987,7 +8987,8 @@
+ 		 * replaced on a later boot. */
+ 		const bool bundle_file = !strncmp(name, "GPUBundles/", sizeof("GPUBundles/") - 1);
+ 		const bool library_file = bundle_file || !strncmp(name, "Library/", sizeof("Library/") - 1) ||
+-		    !strncmp(name, "Applications/", sizeof("Applications/") - 1);
++		    !strncmp(name, "Applications/", sizeof("Applications/") - 1) ||
++		    !strncmp(name, "private/etc/bluetool/", sizeof("private/etc/bluetool/") - 1);
+ 		snprintf(path, sizeof(path), bundle_file ? "/Library/%s" : library_file ? "/%s" : "/private/var/ngpu/%s", name);
+ 		vfs_context_t file_ctx = library_file ? vfs_context_kernel() : ctx;
+ #else

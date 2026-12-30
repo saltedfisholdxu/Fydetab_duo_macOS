@@ -156,6 +156,7 @@ owned_memory_outside_ranges = 64
 owned_memory_outside_reserved = ["0x62000000:0x200000"]
 loader_inputs = true
 packed_data_ramdisk = true
+persistent_data = true
 root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
 macos_identity = true
 

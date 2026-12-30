@@ -401,6 +401,22 @@ class TestInstructionRewriter(unittest.TestCase):
 
 
 class TestMachOContainerRewriting(unittest.TestCase):
+    def test_metal_bridge_rcpc2(self):
+        from metal_isa import check_metal_isa
+
+        def bundle(words, data=None):
+            return build_macho64(
+                [("__TEXT", "__text", pack_words(words), MOD.S_ATTR_PURE_INSTRUCTIONS)],
+                filetype=8, data_in_code_rel_to_sec0=data,
+            )[0]
+
+        # Boot 44 candidate: ldapur x0,[x25,#16]. Keep acquire semantics with ADD + LDAR.
+        for word in (0xD9410320, 0xD9010320, 0x19000000, 0x59C00000, 0x99800000):
+            with self.subTest(word=hex(word)), self.assertRaisesRegex(ValueError, "RCpc2"):
+                check_metal_isa(bundle([word]))
+        check_metal_isa(bundle([0x910042B6, 0xC8DFFEC0, 0xD65F03C0]))
+        check_metal_isa(bundle([0xD9410320, 0xD65F03C0], [(0, 4, 1)]))
+
     def test_thin_arm64e_data_in_code_and_ldr_literal_protection(self):
         # Build __TEXT,__text with:
         #   [0]  paciasp (HINT native)

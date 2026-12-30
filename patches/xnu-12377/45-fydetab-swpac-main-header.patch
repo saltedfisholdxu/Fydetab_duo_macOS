@@ -1,0 +1,20 @@
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -880,6 +880,17 @@
+ 	task_lock(task);
+ 	task->mach_header_vm_address = addr;
+ 	task_unlock(task);
++}
++
++/* activate_exec_state records this slid address before the task runs.
++ * An EL0 trap can read it without taking task_lock or faulting in a page.
++ * A task without exec metadata must not enable standalone rewrites. */
++uint64_t fydetab_swpac_main_header(void);
++uint64_t
++fydetab_swpac_main_header(void)
++{
++	task_t task = current_task();
++	return task == TASK_NULL ? 0 : os_atomic_load(&task->mach_header_vm_address, relaxed);
+ }
+ 
+ void

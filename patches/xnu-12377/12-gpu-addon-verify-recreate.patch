@@ -1,5 +1,6 @@
-GPU addon installer: verify every write by reading it back, and unlink + recreate
-a file whose in-place rewrite fails that check instead of reporting it written.
+GPU addon installer: verify every write by reading it back, unlink + recreate
+on corrupt extents, skip false ENOENT warnings before parent creation, and
+scan parent directories from the allowed Data-volume prefix instead of offset 17.
 
 On pipa hardware (macOS 27, LOG.BIN) six GPU addon files rewritten in place over
 Data-volume extents an unclean shutdown left corrupt read back as EIO
@@ -11,9 +12,17 @@ chunks, fsyncs, then reopens and byte-compares the file; native_gpu_addon_write
 retries once after unlink1() so Data allocates fresh blocks, and a second
 failure is returned (and tallied) instead of being reported as written.
 
+When the first pass fails with ENOENT because a parent directory does not yet
+exist, return ENOENT directly so native_gpu_addon_install() creates parents and
+retries cleanly without a redundant unlink1() or alarming "failed (2)" log.
+Also replace native_gpu_addon_parents()'s hardcoded offset 17
+(sizeof("/private/var/ngpu") - 1) with an allowlist of Data-volume prefixes so
+missing directories shorter than 17 bytes (e.g. /Library/<dir>/...) are created
+safely without stack over-read or mkdir calls on read-only root firmlinks.
+
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8624,43 +8624,88 @@
+@@ -8624,51 +8624,121 @@
  	kfree_data(buffer, chunk);
  	return equal;
  }
@@ -123,6 +132,12 @@ failure is returned (and tallied) instead of being reported as written.
 +	}
 +	error = native_gpu_addon_write_file(path, data, size, mode, ctx, 0);
 +	if (error) {
++		if (error == ENOENT) {
++			/* Parent directory does not exist yet: let native_gpu_addon_install()
++			 * create missing parents and retry cleanly without unlink1 or a false
++			 * failure log. */
++			return ENOENT;
++		}
 +		/* The in-place rewrite failed or does not read back (its extents are the corrupt
 +		 * ones an unclean shutdown left behind): drop the inode so Data allocates fresh
 +		 * blocks, then write and verify once more. A second failure is reported, not
@@ -139,3 +154,32 @@ failure is returned (and tallied) instead of being reported as written.
  /* Creates the missing parent directories of an addon path with the mkdir syscall, /private/var/ngpu itself included (a Data seed
   * that never had add-gpu-plugin-data.py applied has none). The scratch is one 4 KiB page; the mount arguments end below 0xa00. */
  static int
+ native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
+ {
++	static const char *const prefixes[] = {
++		"/private/var/",
++		"/private/etc/",
++		"/Library/",
++		"/Applications/",
++	};
++	size_t start = 0;
++	for (size_t k = 0; k < sizeof(prefixes) / sizeof(prefixes[0]); ++k) {
++		size_t len = strlen(prefixes[k]);
++		if (!strncmp(path, prefixes[k], len)) {
++			start = len;
++			break;
++		}
++	}
++	if (!start) {
++		return EACCES;
++	}
+ 	char parent[192];
+-	strlcpy(parent, path, sizeof(parent));
+-	for (size_t i = sizeof("/private/var/ngpu") - 1; parent[i]; ++i) {
++	if (strlcpy(parent, path, sizeof(parent)) >= sizeof(parent)) {
++		return ENAMETOOLONG;
++	}
++	for (size_t i = start; parent[i]; ++i) {
+ 		if (parent[i] != '/') {
+ 			continue;
+ 		}

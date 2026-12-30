@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
-index 4e69064..d6bc9be 100644
+index 4e69064..0beeb1d 100644
 --- a/bsd/kern/kern_shutdown.c
 +++ b/bsd/kern/kern_shutdown.c
 @@ -65,6 +65,7 @@
@@ -10,7 +10,7 @@ index 4e69064..d6bc9be 100644
  #include <libkern/OSAtomic.h>
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IOMessage.h>
-@@ -182,6 +183,40 @@ extern int vm_swapfile_create_thread_running;
+@@ -182,6 +183,67 @@ extern int vm_swapfile_create_thread_running;
  extern int vm_swapfile_gc_thread_running;
  extern uint32_t cl_sparse_push_error;
  
@@ -46,25 +46,45 @@ index 4e69064..d6bc9be 100644
 +		__asm__ volatile ("wfe");
 +	}
 +}
++
++/* A normal macOS shutdown may take much longer than six seconds. Only
++ * the owner of the final shutdown stage may enable the emergency power
++ * path, after both unmount passes and a fresh buffer-cache check. */
++static __attribute__((noinline)) void
++fydetab_arm_halt_after_drain(int howto, int hostboot_option)
++{
++	if (hostboot_option != HOST_REBOOT_HALT ||
++	    (howto & (RB_HALT | RB_QUICK | RB_NOSYNC | RB_UPSDELAY | RB_PANIC)) != RB_HALT) {
++		return;
++	}
++	uint32_t busy = count_busy_buffers();
++	if (busy != 0) {
++		printf("fydetab: halt watchdog skipped busy=%u\n", busy);
++		return;
++	}
++
++	thread_t watchdog = THREAD_NULL;
++	fydetab_halting_system = 1;
++	if (kernel_thread_start_priority(fydetab_halt_watchdog, NULL, 95, &watchdog) == KERN_SUCCESS) {
++		thread_set_thread_name(watchdog, "fydetab-halt-wdt");
++		thread_deallocate(watchdog);
++		printf("fydetab: halt watchdog armed after drain (6s)\n");
++	} else {
++		printf("fydetab: halt watchdog unavailable after drain\n");
++	}
++}
 +#endif
 +
  int
  reboot_kernel(int howto, char *message)
  {
-@@ -199,6 +234,22 @@ reboot_kernel(int howto, char *message)
+@@ -199,6 +261,15 @@ reboot_kernel(int howto, char *message)
  		return EBUSY;
  	}
  
 +#if defined(__arm64__)
 +	if (howto & RB_HALT) {
-+		thread_t watchdog = THREAD_NULL;
-+
-+		fydetab_halting_system = 1;
-+		printf("fydetab: halt watchdog armed (6s)\n");
-+		if (kernel_thread_start_priority(fydetab_halt_watchdog, NULL, 95, &watchdog) == KERN_SUCCESS) {
-+			thread_set_thread_name(watchdog, "fydetab-halt-wdt");
-+			thread_deallocate(watchdog);
-+		}
++		printf("fydetab: halt requested, waiting for filesystem drain\n");
 +		if (&fydetab_klog_flush_now) {
 +			fydetab_klog_flush_now();
 +		}
@@ -74,7 +94,7 @@ index 4e69064..d6bc9be 100644
  	lck_mtx_lock(&vm_swap_data_lock);
  
  	/* Turn OFF future swapfile reclaimation / compaction etc.*/
-@@ -284,13 +335,28 @@ reboot_kernel(int howto, char *message)
+@@ -284,13 +355,28 @@ reboot_kernel(int howto, char *message)
  #endif /* COREDUMP || CONFIG_UCOREDUMP */
  			startTime = mach_absolute_time();
  			vfs_unmountall(TRUE);
@@ -103,7 +123,7 @@ index 4e69064..d6bc9be 100644
  		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
  
  #if DEVELOPMENT || DEBUG
-@@ -299,6 +365,11 @@ reboot_kernel(int howto, char *message)
+@@ -299,6 +385,11 @@ reboot_kernel(int howto, char *message)
  		{
  			startTime = mach_absolute_time();
  			vfs_unmountall(FALSE);
@@ -115,11 +135,12 @@ index 4e69064..d6bc9be 100644
  			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
  		}
  
-@@ -352,6 +423,12 @@ force_reboot:
+@@ -352,6 +443,13 @@ force_reboot:
  		hostboot_option = HOST_REBOOT_UPSDELAY;
  	}
  
 +#if defined(__arm64__)
++	fydetab_arm_halt_after_drain(howto, hostboot_option);
 +	printf("fydetab: shutdown calling host_reboot(%#x)\n", hostboot_option);
 +	if (&fydetab_klog_flush_now) {
 +		fydetab_klog_flush_now();

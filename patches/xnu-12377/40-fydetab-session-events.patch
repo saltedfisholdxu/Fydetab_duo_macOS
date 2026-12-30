@@ -1,0 +1,98 @@
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -1030,6 +1030,7 @@
+ extern uint8_t *proc_syscall_filter_mask(proc_t);
+ extern void proc_syscall_filter_mask_set(proc_t, uint8_t *);
+ extern pid_t proc_getpid(proc_t);
++extern const char *fydetab_session_name(proc_t);
+ extern void proc_setplatformdata(proc_t, uint32_t, uint32_t, uint32_t);
+ extern void proc_set_sigact(proc_t, int, user_addr_t);
+ extern void proc_set_trampact(proc_t, int, user_addr_t);
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -970,6 +970,34 @@
+ 		p->p_crash_behavior |= POSIX_SPAWN_PANIC_ON_SPAWN_FAIL;
+ 	}
+ }
++
++/* p_comm truncates names longer than 16 chars (e.g. iconservicesagent,
++ * VTDecoderXPCService, TextInputMenuAgent, NotificationCenter), whereas
++ * p_name carries up to 32 chars. Only return fixed labels, never the
++ * mutable process name or anything from the argument vector. */
++const char *
++fydetab_session_name(proc_t p)
++{
++	static const char *const labels[] = {
++		"WindowServer", "loginwindow", "SecurityAgent", "usermanagerd",
++		"Finder", "Dock", "iconservicesagent",
++		"MenuBarAgent", "ControlCenter", "SystemUIServer", "WindowManager",
++		"WallpaperAgent", "Mail", "VTDecoderXPCService", "Problem Reporter",
++		"TextInputMenuAgent", "NotificationCenter",
++		"Terminal", "login", "zsh", "bash", "Fydetab", "fydetab-wifi",
++		"WallpaperAerialsExtension", "WallpaperImageExtension",
++		"bluetoothd", "BlueTool", "configd",
++		"chronod", "CalendarWidgetExtension", "WorldClockWidget",
++		"WeatherWidget", "PhotosReliveWidget", "calaccessd", "containermanagerd", "linkd",
++	};
++
++	for (unsigned i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
++		if (strncmp(p->p_name, labels[i], sizeof(p->p_name)) == 0) {
++			return labels[i];
++		}
++	}
++	return NULL;
++}
+ 
+ void
+ set_proc_name(struct image_params *imgp, proc_t p)
+@@ -2807,6 +2835,13 @@
+ #endif
+ 
+ 	proc_setexecutableuuid(p, &load_result.uuid[0]);
++
++	{
++		const char *fyde_name = fydetab_session_name(p);
++		if (fyde_name != NULL) {
++			printf("fydetab: session-exec %s[%d]\n", fyde_name, proc_getpid(p));
++		}
++	}
+ 
+ 	/* exec-log=1 (bring-up, default off): report every image activation on the console. */
+ 	{
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2380,6 +2380,16 @@
+ 	proc_unlock(p);
+ 	pid = proc_getpid(p);
+ 	exitval = p->p_xstat;
++	{
++		const char *fyde_name = fydetab_session_name(p);
++		if (fyde_name != NULL) {
++			os_reason_t fyde_reason = p->p_exit_reason;
++			printf("fydetab: session-exit %s[%d] status=%#x reason=%u:%llu\n",
++			    fyde_name, pid, (unsigned)exitval,
++			    fyde_reason != OS_REASON_NULL ? (unsigned)fyde_reason->osr_namespace : 0U,
++			    fyde_reason != OS_REASON_NULL ? (unsigned long long)fyde_reason->osr_code : 0ULL);
++		}
++	}
+ 	/* exec-log=1 (bring-up, default off): also report every exit with its wait status and exit reason. */
+ 	{
+ 		int exec_log = 0;
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -3118,12 +3118,11 @@
+ #if defined(__arm64__)
+ 			/* Preserve the original fatal signal before any core dump decision.
+ 			 * Do not read user memory or emit login input or general-purpose registers. */
+-			if (strcmp(p->p_comm, "WindowServer") == 0 ||
+-			    strcmp(p->p_comm, "SecurityAgent") == 0 ||
+-			    strcmp(p->p_comm, "loginwindow") == 0) {
++			const char *fyde_name = fydetab_session_name(p);
++			if (fyde_name != NULL) {
+ 				const arm_saved_state_t *ss = get_user_regs(current_thread());
+ 				printf("fydetab: login-fatal %s[%d] sig=%d exc=%d code=%#llx pc=%#llx lr=%#llx esr=%#llx far=%#llx\n",
+-				    p->p_comm, proc_pid(p), signum, ut->uu_exception,
++				    fyde_name, proc_pid(p), signum, ut->uu_exception,
+ 				    (unsigned long long)ut->uu_code,
+ 				    ss ? (unsigned long long)get_saved_state_pc(ss) : 0ULL,
+ 				    ss ? (unsigned long long)get_saved_state_lr(ss) : 0ULL,

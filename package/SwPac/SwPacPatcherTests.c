@@ -400,6 +400,27 @@ static void test_lrcpc_and_pstate_imm_rewrites(void) {
     CHECK(swpac_compute_rewrite(0xba00040fu, 1, &p) == SWPAC_PATCH_ERR_OPNOTSUPP);  // RMIF x0, #0, #0xf
 }
 
+static void test_main_header_preserved(void) {
+    // XNU reports the ASLR-adjusted start of the selected slice. A fat
+    // binary's file offset must not be added to that virtual address.
+    const uint64_t base = SWPAC_EL0_STANDALONE_MIN + 0x124000ULL;
+    CHECK(!swpac_patcher_standalone_body(base + 0x2a7c, base));  // MenuBarAgent
+    CHECK(!swpac_patcher_standalone_body(base + 0x46fc, base));  // Finder
+    CHECK(!swpac_patcher_standalone_body(base + 0x1d40, base));  // Terminal
+    CHECK(!swpac_patcher_standalone_body(base - 4, base));
+    for (unsigned off = 0; off < 0x10000; off += 4) {
+        CHECK(!swpac_patcher_standalone_body(base + off, base));
+    }
+    CHECK(swpac_patcher_standalone_body(base + 0x10000, base));
+    CHECK(swpac_patcher_standalone_body(base + 0x10ffc, base));
+    CHECK(!swpac_patcher_standalone_body(base + 0x10000, 0));
+    CHECK(!swpac_patcher_standalone_body(base + 0x20000, base + 4));
+    CHECK(!swpac_patcher_standalone_body(base + 0x20000, UINT64_MAX - 4095));
+    CHECK(!swpac_patcher_standalone_body(SWPAC_EL0_SHARED_CACHE_MIN, base));
+    CHECK(!swpac_patcher_standalone_body(SWPAC_EL0_SHARED_CACHE_MIN - 4,
+                                         SWPAC_EL0_SHARED_CACHE_MIN - 4096));
+}
+
 static void test_el0_va_allowed(void) {
     // Below standalone minimum (PAGEZERO / NULL) -> always refused
     CHECK(swpac_patcher_el0_va_allowed(0x0000000000000000ULL, 1) == 0);
@@ -428,6 +449,7 @@ static void test_el0_va_allowed(void) {
 
 int main(void) {
     test_el0_va_allowed();
+    test_main_header_preserved();
     test_ret_br_blr_rewrites();
     test_pac_aut_xpac_and_refusals();
     test_ldraa_ldrab_exhaustive_bounds();

@@ -32,3 +32,10 @@
 36-fydetab-panic-klog-flush.patch
 37-fydetab-range-file-backed.patch
 38-fydetab-login-fatal-signal.patch
+39-fydetab-kernel-stack.patch
+40-fydetab-session-events.patch
+41-fydetab-gpu-sandbox-mig.patch
+42-fydetab-addon-bluetool.patch
+43-fydetab-getattrlist-dataprotect.patch
+44-fydetab-pty-ready.patch
+45-fydetab-swpac-main-header.patch

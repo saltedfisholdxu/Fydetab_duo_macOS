@@ -1,0 +1,32 @@
+Use 32 KiB thread stacks for Fydetab macOS on 4 KiB pages.
+
+Boot 45 crossed the lower stack guard during the login transition. Build
+the allocator, genassym and synchronous vector with the same size. Leave
+the IRQ and dedicated exception stacks and all guards unchanged. Patch 31
+derives the VM alignment and exported shift from the allocation size.
+
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -396,7 +396,7 @@
+  * helps avoid kernel stack overflows when compiling with "-O0".
+  */
+ #ifndef KERNEL_STACK_MULTIPLIER
+-#define KERNEL_STACK_MULTIPLIER (1)
++#define KERNEL_STACK_MULTIPLIER (2)
+ #endif /* KERNEL_STACK_MULTIPLIER */
+ # define KERNEL_STACK_SIZE      (4*4096*KERNEL_STACK_MULTIPLIER)
+ #endif /* XNU_KERNEL_PRIVATE */
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -529,7 +529,11 @@
+ 
+ 	code_signing_config_t cs_config;
+ 
++	/* stack_init runs before the logging locks and console are initialized. */
++	extern int unixnu_kernel_stack_shift;
+ 	printf("%s\n", version); /* log kernel version */
++	printf("fydetab: thread stack=%u page=%u align_shift=%d (bootstrap)\n",
++	    (unsigned)kernel_stack_size, (unsigned)PAGE_SIZE, unixnu_kernel_stack_shift);
+ 
+ #if HAS_UPSI_FAILURE_INJECTION
+ 	check_for_failure_injection(XNU_STAGE_BOOTSTRAP_START);
