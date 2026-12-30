@@ -1,0 +1,66 @@
+--- a/frontend/NativeBridgeMetalFrontend.mm
++++ b/frontend/NativeBridgeMetalFrontend.mm
+@@ -439,25 +439,54 @@
+  return false;
+ }
+-static void noteProblem(NSString *what) {
+- forwardConsole(what.UTF8String);
++// Count exact device OOM messages before the console, first-problem hook and system log.
++// Different texture formats often alternate. Do not collapse unrelated errors, long messages,
++// or embedded NULs into a truncated key. Evicted messages get their full first reports again.
++static uint64_t deviceOOMOccurrence(NSString *what,const char *text) {
++ if(!text || ![what hasSuffix:@": OutOfMemory(Device)"])return 0;
++ struct Entry {char key[120];uint64_t count;bool quiet;};
++ static Entry entries[16]{};
++ static unsigned next;
++ static std::mutex lock;
++ const size_t n=strnlen(text,sizeof entries[0].key);
++ if(n==sizeof entries[0].key || n!=[what lengthOfBytesUsingEncoding:NSUTF8StringEncoding])return 0;
++ std::lock_guard<std::mutex> guard(lock);
++ for(auto &entry:entries) {
++  if(entry.count && entry.quiet==tQuietProblems && !strcmp(text,entry.key))return ++entry.count;
++ }
++ Entry &entry=entries[next++%16];
++ memcpy(entry.key,text,n+1);
++ entry.quiet=tQuietProblems;
++ return entry.count=1;
++}
++static bool noteProblem(NSString *what) {
++ const char *text=what.UTF8String;
++ const uint64_t count=deviceOOMOccurrence(what,text);
++ const bool report=count<=3;
++ if(report)forwardConsole(text);
++ else if(count==32 || count%256==0) {
++  char line[161];
++  snprintf(line,sizeof line,"device-OOM total=%llu %s",(unsigned long long)count,text);
++  forwardConsole(line);
++ }
+  gProblems++;
+- if(tQuietProblems)return;
++ if(tQuietProblems)return report;
+  std::lock_guard<std::mutex> lock(gProblemLock);
+  // The client's line shows its latest real problem (a later failure is what ends a process; the first one was often a harmless note).
+  if(!harmlessProblem(what)) {
+   char line[sizeof gFirstProblem];
+-  strlcpy(line,what.UTF8String?:"?",sizeof line);
++  strlcpy(line,text?:"?",sizeof line);
+   if(strcmp(line,gFirstProblem)) {
+-   memcpy(gFirstProblem,line,sizeof line);
+-   if(native_bridge_metal_problem_hook)native_bridge_metal_problem_hook(gFirstProblem);
++   strlcpy(gFirstProblem,line,sizeof gFirstProblem);
++   if(report && native_bridge_metal_problem_hook)native_bridge_metal_problem_hook(gFirstProblem);
+   }
+  }
+  memcpy(gLastProblems[1],gLastProblems[0],sizeof gLastProblems[0]);
+- strlcpy(gLastProblems[0],what.UTF8String?:"?",sizeof gLastProblems[0]);
++ strlcpy(gLastProblems[0],text?:"?",sizeof gLastProblems[0]);
++ return report;
+ }
+ // NMB_LOG_STDERR: also on stderr (a daemon's NSLog reaches only the unified log, which a bring-up board does not read).
+ static bool logToStderr() {static bool on=getenv("NMB_LOG_STDERR")!=nullptr;return on;}
+-#define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];NSLog(@"%@",nbText);noteProblem(nbText);\
+- if(logToStderr())fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");}while(0)
++#define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];if(noteProblem(nbText)){NSLog(@"%@",nbText);\
++ if(logToStderr())fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");}}while(0)
+ // The render server does not get past the loss of its GPU context: CoreAnimation keeps submitting to the dead context and
+ // the display shows the surfaces it composed last until backboardd restarts (the hang's evidence is in the host's KGSL log

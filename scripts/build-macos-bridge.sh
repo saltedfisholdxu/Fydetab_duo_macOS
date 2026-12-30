@@ -22,6 +22,10 @@ for req in "$M2V/crates/metal2vulkan/Cargo.toml" "$BRIDGE_RS" "$SCANOUT_LL" "$LL
 done
 
 # Guardrail (Hard Safety Rule #7): verify 0003 & 0004 are applied in M2V
+if ! grep -q 'if !tile_reach_capture_enabled()' "$M2V/crates/metal2vulkan-runtime/src/render/capture.rs"; then
+  echo "FATAL: 0003 TileReach capture guard missing in $M2V!" >&2
+  exit 1
+fi
 if ! grep -q "DEFAULT_RUNTIME_STACK_BYTES" "$M2V/crates/metal2vulkan-runtime/src/exit_guard.rs"; then
   echo "FATAL: 0004-apple-8mb-compiler-thread-stack.patch is NOT applied in $M2V!" >&2
   exit 1
@@ -32,6 +36,8 @@ if ! grep -q "has_compile_stack" "$M2V/crates/metal2vulkan-runtime/src/device/co
 fi
 
 mkdir -p "$OUT"
+python3 -B "$SCRIPT_DIR/stage_macos_metal.py" "$MALIMETAL_ROOT/metal-plugin" "$OUT/macos-src"
+BRIDGE_RS="$OUT/macos-src/bridge/NativeMetalBridge.rs"
 if [ ! -f "$OUT/Cargo.lock" ] && [ -f "/Volumes/UnixnuWork/malimetal/bridge-out/Cargo.lock" ]; then
   cp "/Volumes/UnixnuWork/malimetal/bridge-out/Cargo.lock" "$OUT/Cargo.lock"
 fi
@@ -41,7 +47,21 @@ unset CCC_OVERRIDE_OPTIONS
 "$LLVM_AS" -o "$OUT/function_constant.air" "$M2V/crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll"
 "$LLVM_AS" -o "$OUT/scanout_convert.air" "$SCANOUT_LL"
 
-RUNTIME_ID="$((git -C "$M2V" rev-parse HEAD; cd "$M2V" && find crates Cargo.toml -type f -not -path '*/target/*' | sort | xargs shasum -a 256) | shasum -a 256 | cut -c1-32)"
+# The iPadOS build shares the upstream translator. Patch only the private
+# build input and fingerprint the actual patched sources for cache invalidation.
+M2V_COMMIT=$(git -C "$M2V" rev-parse HEAD)
+# Cargo requires this workspace to be a sibling of the bridge workspace.
+PRIVATE_M2V=$(mktemp -d "$(dirname "$OUT")/macos-m2v.XXXXXXXX")
+trap 'rm -rf -- "$PRIVATE_M2V"' EXIT
+cp "$M2V/Cargo.toml" "$PRIVATE_M2V/"
+cp -R "$M2V/crates" "$PRIVATE_M2V/"
+M2V="$PRIVATE_M2V"
+patch -d "$M2V" -p1 -F 0 -f -i "$DEVICE_DIR/patches/malimetal/0006-macos-private-alias.patch"
+patch -d "$M2V" -p1 -F 0 -f -i "$DEVICE_DIR/patches/malimetal/0007-macos-rk3588-compiler-throttle-and-gpl-feedback.patch"
+patch -d "$M2V" -p1 -F 0 -f -i "$DEVICE_DIR/patches/malimetal/0008-macos-pipeline-progress.patch"
+patch -d "$M2V" -p1 -F 0 -f -i "$DEVICE_DIR/patches/malimetal/0009-macos-linked-displacement.patch"
+patch -d "$M2V" -p1 -F 0 -f -i "$DEVICE_DIR/patches/malimetal/0010-macos-private-targets.patch"
+RUNTIME_ID="$((echo "$M2V_COMMIT"; cd "$M2V" && find crates Cargo.toml -type f -not -path '*/target/*' | sort | xargs shasum -a 256) | shasum -a 256 | cut -c1-32)"
 echo "RUNTIME_ID=$RUNTIME_ID"
 
 cat > "$OUT/Cargo.toml" <<TOML
@@ -72,6 +92,14 @@ export NMB_FC_AIR="$OUT/function_constant.air"
 export NMB_SCANOUT_AIR="$OUT/scanout_convert.air"
 export NMB_RUNTIME_ID="$RUNTIME_ID"
 export RUSTC_BOOTSTRAP=1
+# arm64e-apple-darwin defaults to RCpc2. On RK3588S the unscaled
+# acquire/release instructions trap, including in render::Program::drop.
+# Keep the Darwin ABI and acquire/release ordering, and build std the same way.
+if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+  export CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS"$'\x1f''-Ctarget-feature=-rcpc2'
+else
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Ctarget-feature=-rcpc2"
+fi
 export MACOSX_DEPLOYMENT_TARGET=27.0
 export SDKROOT="$SDK"
 export CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse

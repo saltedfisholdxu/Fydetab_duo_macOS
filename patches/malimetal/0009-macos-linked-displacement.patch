@@ -1,0 +1,86 @@
+--- a/crates/metal2vulkan-air/src/canon/link.rs
++++ b/crates/metal2vulkan-air/src/canon/link.rs
+@@ -69,6 +69,70 @@
+     pub code: Result<LinkedCode, Error>,
+ }
+ 
++impl LinkedModule {
++    /// Specialize one private RenderBox implementation before import. A shared
++    /// module with distinct constant sets needs per-function copies instead.
++    /// Leave missing inputs, signatures and all other entry points on the old
++    /// path. Keep refusals local to surviving calls, as for decode errors.
++    pub fn specialize_displacement(mut self, m: &mut Meter) -> Result<Self, Error> {
++        let [function] = self.functions.as_mut_slice() else {
++            return Ok(self);
++        };
++        if function.handle.is_some() || &*function.name != b"displacementMap_v1" {
++            return Ok(self);
++        }
++        let (Ok(code), Ok(constants)) = (&self.code, &mut function.constants) else {
++            return Ok(self);
++        };
++        let [decl] = code.abi.function_constants.as_slice() else {
++            return Ok(self);
++        };
++        if code.abi.linkage_signature.is_some()
++            || decl.index != 1
++            || decl.name.to_string() != "RB::shaderVariant"
++            || constants.len() != 1
++            || !constants.contains_key(&decl.index)
++        {
++            return Ok(self);
++        }
++
++        self.code = self.code.and_then(|LinkedCode { module, mut abi }| {
++            let (pending, states) = super::fc::check(&module, &abi, constants, m)?;
++            let mut parts = module.into_parts();
++            super::fc::bind(
++                &parts.types,
++                &mut parts.consts,
++                &mut parts.globals,
++                &pending,
++                m,
++            )?;
++            let folded = super::static_init::evaluate(
++                &mut parts,
++                &states,
++                super::static_init::Unevaluable::Refuse,
++                m,
++            )?;
++            if !folded.derived.is_empty() || !folded.opaque.is_empty() {
++                return Err(not_implemented(&function.name, "air.static_init"));
++            }
++            // The constructor has executed against the callee, not the caller.
++            // reach() imports only the visible function and its dependencies.
++            for f in parts.funcs.values_mut() {
++                if f.section == Some(Section::StaticInit) {
++                    f.section = None;
++                }
++            }
++            let module = Module::new(parts, m)?;
++            abi.function_constants.clear();
++            constants.clear();
++            Ok(LinkedCode { module, abi })
++        });
++        if let Err(e @ (Error::Budget(_) | Error::Cancelled | Error::Internal(_))) = &self.code {
++            return Err(e.clone());
++        }
++        Ok(self)
++    }
++}
+ /// One function the pipeline links: the name it links it under (its Metal function name, which a
+ /// visible-function reference names) and the function-constant values it was specialized with by
+ /// index, or why those values do not apply to its module (refused only at a surviving call).
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -1346,7 +1346,9 @@
+             handle: handle.map(|h| h.word()),
+         });
+     }
+-    Ok(out.into_iter().map(|(_, l)| l).collect())
++    out.into_iter()
++        .map(|(_, l)| l.specialize_displacement(m).map_err(Error::from))
++        .collect()
+ }
+ 
+ /// The `SpecRequest` of `consts` against the decoded ABI's declared constants.

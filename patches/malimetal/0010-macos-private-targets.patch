@@ -1,0 +1,534 @@
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -48,6 +48,8 @@
+ use std::sync::Arc;
+ use std::sync::Mutex;
+ 
++mod targets;
++
+ /// The size of a pooled block, at most the device's `maxMemoryAllocationSize`.
+ ///
+ /// EVB10 (Mali-G610 under UniXNU): 8 MiB, not 64. The kernel driver makes every allocation of a client of
+@@ -111,6 +113,8 @@
+ /// same case waits for its queue lock instead, in making the image's view.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Fit {
++    /// A private color attachment which is initialized exactly as a new texture.
++    Target,
+     Pooled,
+     Apart,
+ }
+@@ -458,6 +462,8 @@
+     addresses: Option<BlockAddresses>,
+     /// It is the caller's host memory, imported ([`Memory::import_host`]).
+     imported: bool,
++    /// An ordinary runtime allocation, never a VkMemoryDedicatedAllocateInfo import.
++    target: bool,
+ }
+ 
+ /// A buffer over the first `Block::size` bytes of a block, with every usage of an addressed
+@@ -671,6 +677,7 @@
+     types: Vec<vk::MemoryType>,
+     /// The buffers' pools by memory type, then the images' ([`Memory::pool`]).
+     pools: Vec<Pool<Block>>,
++    targets: targets::Cache,
+     block_bytes: u64,
+     /// Blocks are allocated with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`: the device enabled
+     /// `bufferDeviceAddress`, so buffers carry device addresses.
+@@ -705,6 +712,7 @@
+         let count = properties.memory_type_count as usize;
+         let types = properties.memory_types[..count.min(vk::MAX_MEMORY_TYPES)].to_vec();
+         Memory {
++            targets: targets::Cache::default(),
+             pools: (types.iter().chain(&types))
+                 .map(|_| Pool::default())
+                 .collect(),
+@@ -728,6 +736,7 @@
+     /// Its live blocks, by kind.
+     pub(super) fn census(&self) -> Census {
+         let mut census = Census::default();
++        census.empty += self.targets.len() as u64;
+         for pool in &self.pools {
+             pool.count_into(&mut census, |block| block.imported);
+         }
+@@ -1041,6 +1050,7 @@
+                         mapped: Some(Mapped(pointer)),
+                         addresses: None,
+                         imported: true,
++                        target: false,
+                     };
+                     let index = self
+                         .pool(Holds::Buffers, type_index)
+@@ -1133,8 +1143,33 @@
+         );
+     }
+ 
++    /// Called only on final Image drop after its Vulkan views and image are gone.
++    pub(super) fn free_target(&mut self, device: &ash::Device, placement: &Placement) {
++        if let Some(i) = placement.block {
++            let ty = placement.type_index;
++            let pool = self.pool(Holds::Images, ty);
++            if placement.holds == Holds::Images && placement.offset == 0
++                && pool.payload(i).is_some_and(|b| b.target && b.size == placement.size
++                    && b.memory == placement.memory)
++            {
++                if let Some(block) = pool.release(i, 0, placement.size) {
++                    // SAFETY: evicted blocks were already unbound on final drop.
++                    self.targets.put(ty, block, |b| unsafe { b.release(device) });
++                }
++                return;
++            }
++        }
++        self.free(device, placement);
++    }
++
++    fn trim_targets(&mut self, device: &ash::Device, all: bool) -> bool {
++        // SAFETY: only unbound blocks owned by this device enter the cache.
++        self.targets.trim(all, |b| unsafe { b.release(device) })
++    }
++
+     /// Free every block: the device is being destroyed and no resource is left.
+     pub(super) fn destroy(&mut self, device: &ash::Device) {
++        self.trim_targets(device, true);
+         for pool in &mut self.pools {
+             for block in pool.drain() {
+                 // SAFETY: no resource is left, and the device is idle.
+@@ -1236,6 +1271,7 @@
+             mapped,
+             addresses,
+             imported: false,
++            target: false,
+         })
+     }
+ }
+@@ -1328,6 +1364,17 @@
+     )
+ }
+ 
++/// WindowServer render targets are ordinary images except for bounded reuse of
++/// blocks that exceed the pool's size threshold. Import and Apart never opt in.
++pub(super) fn allocate_target(
++    memory: &Mutex<Memory>,
++    device: &ash::Device,
++    requirements: &vk::MemoryRequirements,
++    class: MemoryClass,
++) -> Result<Placement, Error> {
++    place(memory, device, requirements, class, None, Holds::Images, Fit::Target)
++}
++
+ /// [`allocate_image`] in a block of its own (`Fit::Apart`): for an image the runtime keeps for the
+ /// device's lifetime and binds while work that uses others of its kind may be queued, a neutral
+ /// image (`neutral.rs`). Freed, its block goes with it.
+@@ -1394,7 +1441,10 @@
+     let size = requirements.size.max(1);
+     let align = requirements.alignment.max(1);
+     let (candidates, maker) = {
+-        let memory = lock(memory);
++        let mut memory = lock(memory);
++        if memory.targets.len() != 0 {
++            memory.trim_targets(device, false);
++        }
+         let bits = requirements.memory_type_bits;
+         (
+             candidates(&memory.types, bits, class, memory.unified),
+@@ -1405,19 +1455,31 @@
+         return Err(Error::OutOfMemory(MemoryKind::Device));
+     }
+     let dedicated = fit == Fit::Apart || size > maker.block_bytes / 2;
++    let target = dedicated && targets::eligible(fit, holds, class, size);
+     let mut failure = Error::OutOfMemory(MemoryKind::Device);
+     for type_index in candidates {
+         let pool = (holds, type_index);
+         let block_size = if dedicated { size } else { lock(memory).next_block_bytes(pool, size) };
+-        if fit == Fit::Pooled {
+-            if let Some(placement) =
+-                lock(memory).place_pooled(device, pool, size, align, addressed)?
+-            {
++        if fit != Fit::Apart {
++            let mut state = lock(memory);
++            if let Some(placement) = state.place_pooled(device, pool, size, align, addressed)? {
+                 return Ok(placement);
+             }
+-        }
+-        match maker.make(device, type_index, block_size, addressed) {
+-            Ok(block) => {
++            if target {
++                if let Some(block) = state.targets.take(type_index, size) {
++                    // Offset zero satisfies any alignment. Reuse is not vkAllocateMemory:
++                    // allocated() must not count these same bytes a second time.
++                    let index = state.pool(holds, type_index).add(size, true, block, size);
++                    return Ok(state.placement(pool, index, 0, size, false));
++                }
++            }
++        }
++        match targets::make(
++            || maker.make(device, type_index, block_size, addressed),
++            || lock(memory).trim_targets(device, true),
++        ) {
++            Ok(mut block) => {
++                block.target = target;
+                 let mut memory = lock(memory);
+                 let index = memory.add_block(pool, block, block_size, dedicated, size);
+                 return Ok(memory.placement(pool, index, 0, size, addressed.is_some()));
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1127,7 +1127,15 @@
+             }
+         }
+         if let Some(placement) = memory {
+-            lock(&shared.memory).free(shared.vk(), placement);
++            let private = matches!(&self.owner, Owner::Runtime { shareable: false, purgeable, .. }
++                if *lock(purgeable) == PurgeableState::NonVolatile);
++            if private && self.form.placement().is_none() && lock(&self.detached).is_none()
++                && !self.device.is_lost()
++            {
++                lock(&shared.memory).free_target(shared.vk(), placement);
++            } else {
++                lock(&shared.memory).free(shared.vk(), placement);
++            }
+         }
+         if let Owner::Caller(wrapped) = &self.owner {
+             shared.interop.wrapped.forget(wrapped);
+@@ -1889,7 +1897,17 @@
+             false => self.with_undeclared_usage(plan, &layout, usage, twin.is_some(), &facts)?,
+         };
+         let plan = self.with_free_usage(plan, layout.texture_type)?;
+-        let mut image = self.new_texture_image(plan, &layout, descriptor, hazard)?;
++        // Only ordinary private render targets. The separate shared, sparse,
++        // heap, IOSurface and imported texture constructors never choose this.
++        let mut image = if storage == StorageMode::Private && twin.is_none()
++            && layout.texture_type == TextureType::Type2D && layout.samples == 1
++            && plan.usage.contains(ImageUsageFlags::COLOR_ATTACHMENT)
++        {
++            self.new_image_starting(plan, &layout, descriptor, Identity::new(hazard, false),
++                                    Start::ZeroTarget, Device::runtime_owner)?
++        } else {
++            self.new_texture_image(plan, &layout, descriptor, hazard)?
++        };
+         if let Some(twin) = twin {
+             let twin = self.new_texture_image(twin, &layout, descriptor, hazard)?;
+             image.twin = Some(Box::new(twin));
+@@ -3178,6 +3196,17 @@
+         class: MemoryClass,
+         sharing: Sharing<'_>,
+     ) -> Result<(vk::Image, Placement), Error> {
++        self.placed_image_for(plan, texture_type, class, sharing, false)
++    }
++
++    fn placed_image_for(
++        &self,
++        plan: &ImagePlan,
++        texture_type: TextureType,
++        class: MemoryClass,
++        sharing: Sharing<'_>,
++        target: bool,
++    ) -> Result<(vk::Image, Placement), Error> {
+         let shared = self.shared();
+         let raw_device = shared.vk();
+         let view_formats = plan.ash_view_formats();
+@@ -3214,8 +3243,13 @@
+             }
+             None => class,
+         };
++        let allocate = if target {
++            crate::memory::allocate_target
++        } else {
++            crate::memory::allocate_image
++        };
+         let placement =
+-            match crate::memory::allocate_image(&shared.memory, raw_device, &requirements, class) {
++            match allocate(&shared.memory, raw_device, &requirements, class) {
+                 Ok(placement) => placement,
+                 Err(error) => {
+                     // SAFETY: the image is unused.
+@@ -3348,7 +3382,8 @@
+                 };
+                 let sharing = sharing.unwrap_or_else(|| self.shared().sharing());
+                 let (raw, placement) =
+-                    self.placed_image(&plan, layout.texture_type, class, sharing)?;
++                    self.placed_image_for(&plan, layout.texture_type, class, sharing,
++                                          start == Start::ZeroTarget)?;
+                 (plan, raw, placement, false)
+             }
+         };
+@@ -4004,6 +4039,8 @@
+ enum Start {
+     /// Holding what its memory held.
+     Held,
++    /// Same first-use clear, pattern or copy as Zero, also on a cache hit.
++    ZeroTarget,
+     /// Zero in every texel.
+     Zero,
+     /// Moved to `GENERAL` alone, its texels written after (a decoded twin's, by the decode its
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/memory/targets.rs
+@@ -0,0 +1,269 @@
++//! Private macOS bridge only. Cache memory after the final Image drop, never a
++//! VkImage. Backing is per Vulkan device, admission is process-wide and charged
++//! in whole 2 MiB Mali pool granules. No extra worker or callback on a frame.
++use super::{Block, Error, Fit, Holds, MemoryClass};
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++const GRANULE: u64 = 2 << 20;
++const LIMIT: u64 = 64 << 20;
++const MAX_BLOCK: u64 = 32 << 20;
++const IDLE: Duration = Duration::from_secs(2);
++static ENABLED: AtomicBool = AtomicBool::new(false);
++static SPARE: AtomicU64 = AtomicU64::new(0);
++static HITS: AtomicU64 = AtomicU64::new(0);
++static MISSES: AtomicU64 = AtomicU64::new(0);
++static EVICTIONS: AtomicU64 = AtomicU64::new(0);
++static RETRIES: AtomicU64 = AtomicU64::new(0);
++
++#[unsafe(no_mangle)]
++extern "C" fn fyde_target_enable() {
++    ENABLED.store(true, Relaxed);
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn fyde_target_stat(which: u32) -> u64 {
++    match which {
++        0 => HITS.load(Relaxed),
++        1 => MISSES.load(Relaxed),
++        2 => SPARE.load(Relaxed) >> 20,
++        3 => EVICTIONS.load(Relaxed),
++        4 => RETRIES.load(Relaxed),
++        _ => 0,
++    }
++}
++
++pub(super) fn eligible(fit: Fit, holds: Holds, class: MemoryClass, size: u64) -> bool {
++    fit == Fit::Target
++        && holds == Holds::Images
++        && class == MemoryClass::Private
++        && size > super::BLOCK_BYTES / 2
++        && size <= MAX_BLOCK
++        && ENABLED.load(Relaxed)
++}
++
++fn cost(bytes: u64) -> u64 {
++    bytes.next_multiple_of(GRANULE)
++}
++
++#[derive(Default)]
++pub(super) struct Cache(VecDeque<(Instant, u32, Block)>);
++
++impl Cache {
++    pub(super) fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    fn remove(&mut self, index: usize) -> Block {
++        let (_, _, block) = self.0.remove(index).unwrap();
++        SPARE.fetch_sub(cost(block.size), Relaxed);
++        block
++    }
++
++    pub(super) fn take(&mut self, ty: u32, size: u64) -> Option<Block> {
++        let Some(i) = self
++            .0
++            .iter()
++            .rposition(|(_, t, b)| *t == ty && b.size == size)
++        else {
++            MISSES.fetch_add(1, Relaxed);
++            return None;
++        };
++        HITS.fetch_add(1, Relaxed);
++        Some(self.remove(i))
++    }
++
++    // Called under the same memory mutex as the original free. Under
++    // contention another device can consume the credits: no waiting.
++    pub(super) fn put(&mut self, ty: u32, block: Block, mut release: impl FnMut(Block)) {
++        if !block.target
++            || block.imported
++            || block.addresses.is_some()
++            || block.size <= super::BLOCK_BYTES / 2
++            || block.size > MAX_BLOCK
++        {
++            release(block);
++            return;
++        }
++        let bytes = cost(block.size);
++        while SPARE
++            .fetch_update(Relaxed, Relaxed, |n| {
++                (n + bytes <= LIMIT).then_some(n + bytes)
++            })
++            .is_err()
++        {
++            if self.0.is_empty() {
++                release(block);
++                return;
++            }
++            EVICTIONS.fetch_add(1, Relaxed);
++            release(self.remove(0));
++        }
++        self.0.push_back((Instant::now(), ty, block));
++    }
++
++    // Lazy expiry on the next placement; an OOM or device teardown drains all.
++    pub(super) fn trim(&mut self, all: bool, mut release: impl FnMut(Block)) -> bool {
++        let before = self.len();
++        while self
++            .0
++            .front()
++            .is_some_and(|(when, _, _)| all || when.elapsed() >= IDLE)
++        {
++            EVICTIONS.fetch_add(1, Relaxed);
++            release(self.remove(0));
++        }
++        self.len() < before
++    }
++}
++
++pub(super) fn make<T>(
++    mut allocate: impl FnMut() -> Result<T, Error>,
++    drain: impl FnOnce() -> bool,
++) -> Result<T, Error> {
++    let result = allocate();
++    if matches!(result, Err(Error::OutOfMemory(_))) && drain() {
++        RETRIES.fetch_add(1, Relaxed);
++        return allocate();
++    }
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::error::MemoryKind;
++    use ash::vk;
++    use std::sync::Mutex;
++    static SERIAL: Mutex<()> = Mutex::new(());
++    const FULL: u64 = 32252 << 10;
++
++    fn block(size: u64) -> Block {
++        Block {
++            memory: vk::DeviceMemory::null(),
++            size,
++            mapped: None,
++            addresses: None,
++            imported: false,
++            target: true,
++        }
++    }
++
++    #[test]
++    fn opt_in_and_bounds() {
++        let _serial = SERIAL.lock().unwrap();
++        use Holds::Images;
++        use MemoryClass::Private;
++        assert!(!eligible(Fit::Target, Images, Private, FULL));
++        fyde_target_enable();
++        assert!(eligible(Fit::Target, Images, Private, FULL));
++        for f in [Fit::Apart, Fit::Pooled] {
++            assert!(!eligible(f, Images, Private, FULL));
++        }
++        assert!(!eligible(Fit::Target, Holds::Buffers, Private, FULL));
++        for c in [
++            MemoryClass::Memoryless,
++            MemoryClass::Shared,
++            MemoryClass::Managed,
++            MemoryClass::WriteCombined,
++        ] {
++            assert!(!eligible(Fit::Target, Images, c, FULL));
++        }
++        for n in [0, 4 << 20, MAX_BLOCK + 1, u64::MAX] {
++            assert!(!eligible(Fit::Target, Images, Private, n));
++        }
++        ENABLED.store(false, Relaxed);
++    }
++
++    #[test]
++    fn exact_matching_expiry_and_rejection() {
++        let _serial = SERIAL.lock().unwrap();
++        let mut cache = Cache::default();
++        let mut released = 0;
++        let mut imported = block(FULL);
++        imported.imported = true;
++        let mut apart = block(FULL);
++        apart.target = false;
++        for b in [imported, apart, block(0), block(MAX_BLOCK + 1)] {
++            cache.put(0, b, |_| released += 1);
++        }
++        assert_eq!(released, 4);
++        assert_eq!(cache.len(), 0);
++        cache.put(0, block(FULL), |_| panic!());
++        assert!(cache.take(0, FULL - 4096).is_none());
++        assert!(cache.take(1, FULL).is_none());
++        assert_eq!(cache.take(0, FULL).unwrap().size, FULL);
++        assert!(cache.take(0, FULL).is_none());
++        cache.put(0, block(FULL), |_| panic!());
++        cache.0[0].0 -= IDLE;
++        assert!(cache.trim(false, |_| released += 1));
++        assert_eq!(released, 5);
++        assert_eq!(fyde_target_stat(2), 0);
++    }
++
++    #[test]
++    fn process_cap_and_eviction_across_devices() {
++        let _serial = SERIAL.lock().unwrap();
++        let mut a = Cache::default();
++        let mut b = Cache::default();
++        let mut released = 0;
++        a.put(0, block(FULL), |_| panic!());
++        a.put(1, block(FULL), |_| panic!());
++        assert_eq!(fyde_target_stat(2), 64);
++        b.put(0, block(FULL), |_| released += 1);
++        assert_eq!(b.len(), 0);
++        a.put(2, block(16640 << 10), |_| released += 1);
++        assert_eq!(fyde_target_stat(2), 50);
++        assert!(a.take(0, FULL).is_none());
++        assert!(a.take(1, FULL).is_some());
++        assert!(a.trim(true, |_| released += 1));
++        assert!(!a.trim(true, |_| panic!()));
++        assert_eq!(released, 3);
++        assert_eq!(fyde_target_stat(2), 0);
++    }
++
++    #[test]
++    fn only_retry_after_reclaim_once() {
++        let oom = || Error::OutOfMemory(MemoryKind::Device);
++        let mut n = 0;
++        assert_eq!(
++            make(
++                || {
++                    n += 1;
++                    if n == 1 { Err(oom()) } else { Ok(7) }
++                },
++                || true
++            )
++            .unwrap(),
++            7
++        );
++        assert_eq!(n, 2);
++        assert!(
++            make::<()>(
++                || {
++                    n += 1;
++                    Err(oom())
++                },
++                || true
++            )
++            .is_err()
++        );
++        assert_eq!(n, 4);
++        assert!(
++            make::<()>(
++                || {
++                    n += 1;
++                    Err(oom())
++                },
++                || false
++            )
++            .is_err()
++        );
++        assert_eq!(n, 5);
++        assert!(matches!(
++            make::<()>(|| Err(Error::DeviceLost), || panic!()),
++            Err(Error::DeviceLost)
++        ));
++    }
++}

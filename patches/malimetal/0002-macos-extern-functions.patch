@@ -1,0 +1,138 @@
+--- a/frontend/NativeBridgeMetalFrontend.mm
++++ b/frontend/NativeBridgeMetalFrontend.mm
+@@ -1427,7 +1427,71 @@
+ // without them create_metal_dag ended in a null program and iconservicesagent crashed in create_program_and_arguments. Such a function has
+ // no runtime handle: it is stitched from its bitcode (functionBitcode) and refused as a pipeline's own function.
+ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name);
++// Rust nmb_library_new uses air_slice. Keep the identical subrange for function
++// enumeration, CI lookup and bitcode stitching. storage owns the whole file.
++static bool metalAirSlice(const uint8_t *&file, size_t &length) {
++ if (!file || length<4) return false;
++ if (!memcmp(file,"MTLB",4)) return length>=88;
++ if (length<8 || memcmp(file,"\xca\xfe\xba\xbe",4)) return false;
++ auto be32=[](const uint8_t *p) -> uint32_t {
++  return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|p[3];
++ };
++ const uint32_t count=be32(file+4);
++ if (count>(length-8)/20) return false;
++ for (uint32_t i=0;i<count && i<16;i++) {
++  const uint8_t *arch=file+8+i*20;
++  if (be32(arch)!=0x01000017u) continue;
++  const size_t at=be32(arch+8), size=be32(arch+12);
++  if (at<8+size_t(count)*20 || at>length || size<88 || size>length-at || memcmp(file+at,"MTLB",4)) return false;
++  file+=at; length=size;
++  return true;
++ }
++ return false;
++}
++
++static void setLibraryBytes(NBLibrary *library, const uint8_t *bytes, size_t length) {
++ if (metalAirSlice(bytes,length)) {library.bytes=bytes;library.length=length;}
++}
++// Core Image queries this list separately from the library's public entry
++// points. A missing selector (nil) is not equivalent to an empty array.
++static NSArray<NSString *> *externalNames(const uint8_t *file, size_t length) {
++ if(!file || length<88 || memcmp(file,"MTLB",4))return @[];
++ uint64_t offset,bytes;memcpy(&offset,file+24,8);memcpy(&bytes,file+32,8);
++ if(offset<88 || offset>length-4 || bytes>length-4-offset)return @[];
++ uint32_t count;memcpy(&count,file+offset,4);
++ size_t at=offset+4,limit=at+bytes;
++ if(count>bytes/8)return @[];
++ NSMutableArray<NSString *> *names=[NSMutableArray array];
++ for(uint32_t i=0;i<count;i++) {
++  if(limit-at<8)return @[];
++  uint32_t size;memcpy(&size,file+at,4);
++  if(size<8 || size>limit-at)return @[];
++  const size_t end=at+size;
++  const uint8_t *name=nullptr;size_t len=0;int type=-1;
++  size_t t=at+4;
++  while(end-t>=4 && memcmp(file+t,"ENDT",4)) {
++   if(end-t<6)return @[];
++   uint16_t n;memcpy(&n,file+t+4,2);
++   if(n>end-t-6)return @[];
++   const uint8_t *v=file+t+6;
++   if(!memcmp(file+t,"NAME",4)){name=v;len=strnlen((const char *)v,n);}
++   else if(!memcmp(file+t,"TYPE",4) && n)type=*v;
++   t+=6+n;
++  }
++  if(end-t<4)return @[];
++  if(type==5 && len) {
++   NSString *s=[[NSString alloc] initWithBytes:name length:len encoding:NSUTF8StringEncoding];
++   if(!s)return @[];
++   [names addObject:s];
++  }
++  at=end;
++ }
++ return [names copy];
++}
+ @implementation NBLibrary
++- (NSArray<NSString *> *)externFunctionNames {
++ return externalNames(_bytes,_length);
++}
+ - (void)dealloc {nmb_library_release(_handle);}
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
+  return [self nb_newFunctionWithName:name constantValues:values zeroRest:NO error:error];
+@@ -1491,10 +1555,20 @@
+  if(!function){if(error)*error=nbError([NSString stringWithFormat:@"function %@: %@",d.name,lastError()]);return nil;}
+  if(error)*error=nil;return function;
+ }
++- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
++ NSError *error=nil;
++ id<MTLFunction> function=[self newFunctionWithDescriptor:d error:&error];
++ if(handler)handler(function,error);
++}
+ - (NSArray<NSString *> *)functionNames {
+  NSMutableArray *names=[NSMutableArray array];
+  for(uint32_t i=0,n=nmb_library_function_count(_handle);i<n;i++) {
+-  char name[256];nmb_library_function_name(_handle,i,name,sizeof name);[names addObject:[NSString stringWithUTF8String:name]];
++  const size_t nbytes=nmb_library_function_name(_handle,i,nullptr,0);
++  if (!nbytes || nbytes==SIZE_MAX) continue;
++  std::vector<char> buf(nbytes+1);
++  if(nmb_library_function_name(_handle,i,buf.data(),buf.size())!=nbytes)continue;
++  NSString *name=[[NSString alloc] initWithBytes:buf.data() length:nbytes encoding:NSUTF8StringEncoding];
++  if(name)[names addObject:name];
+  }
+  return names;
+ }
+@@ -4214,7 +4288,7 @@
+  const uint64_t libraryBegan=nowUs();
+  NmbLibrary *handle=nmb_library_new(gDevice,bytes,size,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;library.bytes=(const uint8_t *)bytes;library.length=size;
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=mapped;setLibraryBytes(library,(const uint8_t *)bytes,size);
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {
+@@ -4223,7 +4297,7 @@
+  const uint64_t libraryBegan=nowUs();
+  NmbLibrary *handle=nmb_library_new(gDevice,bytes.bytes,bytes.length,false);gTimeLibrary.add(libraryBegan);
+  if(!handle)return failWith<id<MTLLibrary>>(error,@"library",nil);
+- NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;library.bytes=(const uint8_t *)bytes.bytes;library.length=bytes.length;
++ NBLibrary *library=[NBLibrary new];library.handle=handle;library.storage=bytes;setLibraryBytes(library,(const uint8_t *)bytes.bytes,bytes.length);
+  if(error)*error=nil;return (id<MTLLibrary>)library;
+ }
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+@@ -4364,6 +4438,11 @@
+ }
+ // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
+ // render server got nil and aborted with "Metal failed to build compute pipeline" on the first backdrop (a respring).
++- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))handler {
++ NSError *error=nil;
++ id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
++ if(handler)handler(state,error);
++}
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
+  return [(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+ }
+@@ -4397,8 +4476,9 @@
+  if(!handle) {
+   // The tail of the text (what a client's problem row keeps) names the fragment function, the linked functions given and the compiler's
+   // state: a missing linked function there is RenderBox's stitched custom_blend, which needs the compiler.
+-  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
+-      (unsigned long)d.fragmentLinkedFunctions.functions.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
++  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu private %lu preloaded %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
++      (unsigned long)d.fragmentLinkedFunctions.functions.count,(unsigned long)d.fragmentLinkedFunctions.privateFunctions.count,
++      (unsigned long)d.fragmentPreloadedLibraries.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
+   static std::atomic<int> told{0};
+   if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
+   if(error)*error=nbError([@"render pipeline: " stringByAppendingString:why]);

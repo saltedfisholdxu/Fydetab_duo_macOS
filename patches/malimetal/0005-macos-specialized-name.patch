@@ -1,0 +1,134 @@
+--- a/frontend/NativeBridgeMetalFrontend.mm
++++ b/frontend/NativeBridgeMetalFrontend.mm
+@@ -1610,8 +1610,10 @@
+   journal(head+std::string(name.UTF8String?:"?")+" k="+text+(handle?std::string():" err="+std::string(lastError().UTF8String?:"?"))+" | "+quartzCoreCallers());
+  }
+  if(!handle){
+-  noteProblem([NSString stringWithFormat:@"specialized function %@: %@",name,lastError()]);
+-  if(error)*error=nbError([NSString stringWithFormat:@"specialized function: %@",lastError()]);return nil;
++  NSString *err=lastError();
++  if(error || ![err containsString:@"EntryNotFound"])
++   noteProblem([NSString stringWithFormat:@"specialized function %@: %@",name,err]);
++  if(error)*error=nbError([NSString stringWithFormat:@"specialized function: %@",err]);return nil;
+  }
+  NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  function.constantsText=text;function.library=self;function.constantValues=snapshot;if(error)*error=nil;return (id<MTLFunction>)function;
+@@ -1621,13 +1623,35 @@
+  handler(function,error);
+ }
+ - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+-// The descriptor's name and constants; its specialized name only labels Metal's function and its options ask for compile-time work the
+-// runtime does when the function is made.
++// Keep the AIR entry name for library lookups. Retain explicit specialized
++// export names on visible functions for any client before returning.
+ - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
+  if(!d.name){if(error)*error=nbError(@"a function name is required");return nil;}
+- if(d.constantValues)return [self newFunctionWithName:d.name constantValues:d.constantValues error:error];
+- id<MTLFunction> function=[self newFunctionWithName:d.name];
+- if(!function){if(error)*error=nbError([NSString stringWithFormat:@"function %@: %@",d.name,lastError()]);return nil;}
++ id<MTLFunction> function;
++ if(d.constantValues) {
++  function=[self newFunctionWithName:d.name constantValues:d.constantValues error:error];
++  if(!function)return nil;
++ } else {
++  function=[self newFunctionWithName:d.name];
++  if(!function){if(error)*error=nbError([NSString stringWithFormat:@"function %@: %@",d.name,lastError()]);return nil;}
++ }
++ NSString *specialized=d.specializedName;
++ if(specialized.length && ![d.name isEqualToString:specialized] &&
++    function.functionType==MTLFunctionTypeVisible) {
++  NmbFunction *handle=((NBFunction *)function).handle;
++  if(handle) {
++   if(!nmb_function_set_link_alias(handle,specialized.UTF8String)) {
++    if(error)*error=nbError(lastError());
++    return nil;
++   }
++   static std::atomic<unsigned> aliases{0};
++   if(aliases.fetch_add(1)<8) {
++    NSString *msg=[NSString stringWithFormat:@"native-metal: b17 private alias %@ entry=%@",specialized,d.name];
++    NSLog(@"%@",msg);
++    forwardConsole(msg.UTF8String);
++   }
++  }
++ }
+  if(error)*error=nil;return function;
+ }
+ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+--- a/frontend/bridge/NativeMetalObjects.h
++++ b/frontend/bridge/NativeMetalObjects.h
+@@ -136,6 +136,8 @@
+ NmbFunction *nmb_function_new_zero_constants(NmbLibrary *, const char *name);
+ /* nmb_function_new_specialized, with every declared constant the caller left out set to zero (false for a bool). */
+ NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
++/* Only on a fresh, exclusively owned function before publishing the handle. */
++int nmb_function_set_link_alias(NmbFunction *, const char *alias);
+ void nmb_function_release(NmbFunction *);
+ /* Metal's MTLFunctionType (1 vertex, 2 fragment, 3 kernel, ...). */
+ uint64_t nmb_function_type(const NmbFunction *);
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -1201,7 +1201,7 @@
+ // ---- libraries and functions ----
+ 
+ pub struct NmbLibrary(Library, Vec<String>);
+-pub struct NmbFunction(Function);
++pub struct NmbFunction(Function, Option<String>);
+ 
+ /// # Safety
+ /// `bytes` holds `length` bytes.
+@@ -1252,7 +1252,7 @@
+         }
+         // SAFETY: the caller's contract.
+         let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
+-        Ok(boxed(NmbFunction(get(library)?.0.new_function_with_name(name).map_err(e("function"))?)))
++        Ok(boxed(NmbFunction(get(library)?.0.new_function_with_name(name).map_err(e("function"))?, None)))
+     })
+ }
+ 
+@@ -1327,7 +1327,7 @@
+             }
+         }
+         let function = get(library)?.0.new_function_with_name_constant_values(name, &values).map_err(e("specialized function"))?;
+-        Ok(boxed(NmbFunction(function)))
++        Ok(boxed(NmbFunction(function, None)))
+     })
+ }
+ 
+@@ -1378,7 +1378,22 @@
+             values.by_index.insert(constant.index(), FunctionConstantValue::new(ty, vec![0; bytes]));
+         }
+         let function = library.new_function_with_name_constant_values(name, &values).map_err(e("zero-specialized function"))?;
+-        Ok(boxed(NmbFunction(function)))
++        Ok(boxed(NmbFunction(function, None)))
++    })
++}
++
++/// # Safety
++/// This function handle is new and exclusively owned. The alias is a live C string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_function_set_link_alias(function: *mut NmbFunction, alias: *const c_char) -> i32 {
++    guard(0, || {
++        if alias.is_null() {
++            return Err("null link alias".into());
++        }
++        // SAFETY: the caller keeps this string live through the call.
++        let name = unsafe { CStr::from_ptr(alias) }.to_str().map_err(e("link alias"))?;
++        get_mut(function)?.1 = Some(name.to_owned());
++        Ok(1)
+     })
+ }
+ 
+@@ -1454,7 +1469,12 @@
+     }
+     // SAFETY: the caller's contract: `count` live handles.
+     let handles = unsafe { std::slice::from_raw_parts(functions, usize::try_from(count).map_err(e("linked function count"))?) };
+-    handles.iter().map(|&function| Ok(get(function)?.0.linked_function())).collect()
++    handles.iter().map(|&function| {
++        let handle = get(function)?;
++        let mut linked = handle.0.linked_function();
++        linked.link_alias = handle.1.clone();
++        Ok(linked)
++    }).collect()
+ }
+ 
+ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result<ComputePipelineDescriptor, String> {

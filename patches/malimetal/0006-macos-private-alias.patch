@@ -1,0 +1,116 @@
+--- a/crates/metal2vulkan/src/pipeline/descriptor.rs
++++ b/crates/metal2vulkan/src/pipeline/descriptor.rs
+@@ -245,6 +245,8 @@
+ #[non_exhaustive]
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct LinkedFunction {
++    /// The descriptor's exported symbol, distinct from the library entry name.
++    pub link_alias: Option<String>,
+     pub function: Function,
+     pub constants: FunctionConstantValues,
+     /// The function was made compiled to a binary (`MTLFunctionOptionCompileToBinary`), as
+@@ -258,6 +260,7 @@
+     /// `function` with no constant values, not compiled to a binary.
+     pub fn new(function: Function) -> LinkedFunction {
+         LinkedFunction {
++            link_alias: None,
+             function,
+             constants: FunctionConstantValues::defaults(),
+             precompiled: false,
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -233,6 +233,7 @@
+         LinkedSource {
+             key: LinkedKey {
+                 list: crate::pipeline::descriptor::LinkedList::Functions,
++                link_alias: None,
+                 name,
+                 air_hash: container::sha256(bitcode),
+                 constants,
+@@ -251,6 +252,7 @@
+             LinkedKey {
+                 list,
+                 name: info.name,
++                link_alias: f.link_alias.as_deref(),
+                 air_hash: info.air_hash,
+                 constants: &f.constants,
+             }
+@@ -391,11 +393,34 @@
+ 
+ /// Specialize `decoded` for `req`, linking the request's functions and dynamic libraries.
+ fn specialize_request(
+-    decoded: air::Decoded,
++    mut decoded: air::Decoded,
+     req: &SpecRequest,
+     r: &Request<'_>,
+     m: &mut Meter,
+ ) -> Result<air::Entry, Error> {
++    // RenderBox (and other Metal clients) may supply one or more private
++    // functions under explicit Metal export names (e.g. `custom_fn` and
++    // `custom_blend` in one pipeline). Rewrite each matching callable
++    // reference once in this request's own copy when there is a single
++    // unambiguous private alias match. Leave real entries, constants,
++    // signature checks and shared AIR intact.
++    for reference in &mut decoded.abi.visible_function_refs {
++        if !matches!(reference.target, air::abi::VisibleTarget::Function(_)) {
++            continue;
++        }
++        let mut matches = r.linked.iter().filter(|linked| {
++            let k = linked.key;
++            matches!(k.list, crate::pipeline::descriptor::LinkedList::PrivateFunctions)
++                && k.link_alias.is_some_and(|a| {
++                    !a.is_empty() && a != k.name && a.as_bytes() == reference.symbol.0.as_ref()
++                })
++        });
++        if let (Some(only), None) = (matches.next(), matches.next()) {
++            let k = only.key;
++            m.charge(k.name.len())?;
++            reference.symbol.0 = k.name.as_bytes().into();
++        }
++    }
+     let linked = linked_modules(&decoded.abi, r.linked, m)?;
+     let dynamic = dynamic_links(&decoded.module, &linked, &r.dynamic, m)?;
+     Ok(air::specialize_dynamic(
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -32,6 +32,7 @@
+ #[derive(Clone, Copy, Debug)]
+ pub struct LinkedKey<'a> {
+     pub list: LinkedList<'a>,
++    pub link_alias: Option<&'a str>,
+     pub name: &'a str,
+     pub air_hash: Hash256,
+     pub constants: &'a FunctionConstantValues,
+@@ -416,6 +417,9 @@
+             };
+             h.bytes(&l.air_hash).bytes(l.name.as_bytes());
+             constants(&mut h, l.constants);
++            if let Some(alias) = l.link_alias {
++                h.bytes(b"linked-alias-v1").bytes(alias.as_bytes());
++            }
+         }
+     }
+     // Appended only when present, as above.
+--- a/crates/metal2vulkan/src/pipeline/table.rs
++++ b/crates/metal2vulkan/src/pipeline/table.rs
+@@ -113,6 +113,7 @@
+         constants: &'a FunctionConstantValues,
+     ) -> LinkedKey<'a> {
+         LinkedKey {
++            link_alias: None,
+             list,
+             name,
+             air_hash: [hash; 32],
+--- a/crates/metal2vulkan-runtime/src/binary_archive/metal_key.rs
++++ b/crates/metal2vulkan-runtime/src/binary_archive/metal_key.rs
+@@ -444,6 +444,10 @@
+             .map(|linked| {
+                 let mut member = Key(Sha256::new());
+                 member.function(&linked.function, &linked.constants);
++                if let Some(alias) = &linked.link_alias {
++                    member.bytes(b"linked-alias-v1");
++                    member.bytes(alias.as_bytes());
++                }
+                 member.finish()
+             })
+             .collect();

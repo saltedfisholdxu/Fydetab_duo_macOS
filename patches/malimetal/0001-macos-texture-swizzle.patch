@@ -1,0 +1,181 @@
+--- a/frontend/NativeBridgeMetalFrontend.mm
++++ b/frontend/NativeBridgeMetalFrontend.mm
+@@ -823,6 +823,7 @@
+ @property(nonatomic) IOSurfaceRef surface;
+ @property(nonatomic) NSUInteger offset,rowBytes;
+ @property(nonatomic,strong) id<MTLTexture> parent;
++@property(nonatomic) NSUInteger parentRelativeLevel,parentRelativeSlice;
+ @property(nonatomic,strong) id<MTLHeap> parentHeap;
+ @property(nonatomic) NSUInteger heapOffset;
+ @property(nonatomic) BOOL counted;   // its surface counted in use (countUse)
+@@ -1050,10 +1051,39 @@
+  while(down*4u<height)down<<=1;
+  return (size_t)across*down*8;
+ }
++static_assert(sizeof(NmbTextureDescriptor)==14*sizeof(uint64_t) && offsetof(NmbTextureDescriptor,swizzle)==13*sizeof(uint64_t),
++              "Metal swizzle descriptor ABI mismatch");
++static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
++ return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
++}
++static MTLTextureSwizzleChannels unpackedSwizzle(uint64_t s) {
++ if(!s)return MTLTextureSwizzleChannelsDefault;
++ return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(s&255),(MTLTextureSwizzle)((s>>8)&255),
++                                      (MTLTextureSwizzle)((s>>16)&255),(MTLTextureSwizzle)((s>>24)&255));
++}
++// Only requested mappings, never texture contents, object labels or addresses.
++static void noteSwizzle(bool view,uint64_t format,uint64_t width,uint64_t height,uint64_t packed) {
++ if(!packed || packed==packedSwizzle(MTLTextureSwizzleChannelsDefault))return;
++ static const bool enabled=[]{
++  const char *p=getprogname();
++  return p && (!strcmp(p,"WindowServer") || !strcmp(p,"SecurityAgent"));
++ }();
++ if(!enabled)return;
++ static std::atomic<unsigned> counts[2]{};
++ auto &count=counts[view?1:0];
++ if(count.load(std::memory_order_relaxed)>=6 || count.fetch_add(1,std::memory_order_relaxed)>=6)return;
++ const auto s=unpackedSwizzle(packed);
++ char line[144];
++ snprintf(line,sizeof line,"texture-swizzle %s fmt=%llu %llux%llu rgba=%u,%u,%u,%u",view?"view":"descriptor",
++          (unsigned long long)format,(unsigned long long)width,(unsigned long long)height,
++          (unsigned)s.red,(unsigned)s.green,(unsigned)s.blue,(unsigned)s.alpha);
++ forwardConsole(line);
++}
+ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+  if(!d)return false;
+  *out={(uint64_t)d.textureType,gNarrowXR?narrowXR(d.pixelFormat):(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
+-       textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable")};
++       textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle)};
++ noteSwizzle(false,out->format,out->width,out->height,out->swizzle);
+  if(isPvrtc(out->format)) {
+   static std::atomic<bool> told;
+   if(!told.exchange(true)){const char *note="native-metal: PVRTC textures are made RGBA8 and decoded on the CPU\n";(void)!write(2,note,strlen(note));}
+@@ -1065,6 +1095,7 @@
+ - (void)dealloc {nmb_texture_release(_handle);if(_surface){if(_counted)IOSurfaceDecrementUseCount(_surface);CFRelease(_surface);}}
+ - (void)countUse {if(_surface && !_counted && gCountsSurfaceUse){IOSurfaceIncrementUseCount(_surface);_counted=YES;}}
+ - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
++- (MTLTextureSwizzleChannels)swizzle {return unpackedSwizzle(_descriptor.swizzle);}
+ - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
+ - (NSUInteger)width {return _descriptor.width;}
+ - (NSUInteger)height {return _descriptor.height;}
+@@ -1105,7 +1136,22 @@
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices {
+  const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+- return [self view:nmb_texture_new_view(_handle,gNarrowXR?(MTLPixelFormat)narrowXR(format):format,type,l,s,false)];
++ NBTexture *view=(NBTexture *)[self view:nmb_texture_new_view(_handle,gNarrowXR?(MTLPixelFormat)narrowXR(format):format,type,l,s,false)];
++ view.parentRelativeLevel=levels.location;view.parentRelativeSlice=slices.location;
++ return (id<MTLTexture>)view;
++}
++- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
++ const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
++ if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
++ if(gNarrowXR)format=(MTLPixelFormat)narrowXR(format);
++ const uint64_t packed=packedSwizzle(swizzle);
++ NBTexture *view=(NBTexture *)[self view:nmb_texture_new_view_swizzle(_handle,format,type,l,s,packed)];
++ view.parentRelativeLevel=levels.location;view.parentRelativeSlice=slices.location;
++ if(view && packed!=packedSwizzle(MTLTextureSwizzleChannelsDefault)) {
++  const auto desc=view.descriptor;
++  noteSwizzle(true,format,desc.width,desc.height,packed);
++ }
++ return (id<MTLTexture>)view;
+ }
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+--- a/frontend/bridge/NativeMetalObjects.h
++++ b/frontend/bridge/NativeMetalObjects.h
+@@ -87,6 +87,7 @@
+ struct NmbTextureDescriptor {
+     uint64_t type, format, width, height, depth, levels, samples, array_length, usage, options;
+     uint64_t rotation, framebuffer_only, is_drawable;
++    uint64_t swizzle; /* RGBA in bits 0..31, red first. Bit 32 marks an explicit mapping, including all zero. */
+ };
+ /* Heaps: type 0 automatic / 1 placement; offset UINT64_MAX asks an automatic heap to place the resource. */
+ NmbHeap *nmb_heap_new(NmbDevice *, uint64_t type, uint64_t size, uint64_t options);
+@@ -110,6 +111,7 @@
+ NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
+ /* whole: a view of every level and slice as format; else levels and slices are {start, count} and kind the view's texture type. */
+ NmbTexture *nmb_texture_new_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
++NmbTexture *nmb_texture_new_view_swizzle(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], uint64_t swizzle);
+ /* setPurgeableState: with Metal's raw state; the answer's raw state, 0 where it fails. */
+ uint64_t nmb_texture_set_purgeable_state(const NmbTexture *, uint64_t state);
+ uint64_t nmb_buffer_set_purgeable_state(const NmbBuffer *, uint64_t state);
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -11,7 +11,7 @@
+     BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
+     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
+     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureUsage,
+-    TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
++    TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
+ };
+ use metal2vulkan::pipeline::{
+     ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageSource,
+@@ -966,4 +966,22 @@
+     pub rotation: u64,
+     pub framebuffer_only: u64,
+     pub is_drawable: u64,
++    pub swizzle: u64,
++}
++
++const _: () = {
++    assert!(std::mem::size_of::<NmbTextureDescriptor>() == 14 * 8);
++    assert!(std::mem::offset_of!(NmbTextureDescriptor, swizzle) == 13 * 8);
++};
++
++// Zero means the descriptor omitted the mapping. Explicit zero in all four lanes has bit 32 set.
++fn swizzle_of(packed: u64) -> Result<Option<TextureSwizzleChannels>, String> {
++    if packed == 0 { return Ok(None); }
++    if packed >> 32 != 1 { return Err("invalid texture swizzle marker".into()); }
++    let channel = |shift: u32| raw::<TextureSwizzle>((packed >> shift) & 0xff, "texture swizzle");
++    Ok(Some(TextureSwizzleChannels::new(channel(0)?, channel(8)?, channel(16)?, channel(24)?)))
++}
++
++fn swizzle_packed(s: TextureSwizzleChannels) -> u64 {
++    (1u64 << 32) | s.red.as_raw() as u64 | (s.green.as_raw() as u64) << 8 | (s.blue.as_raw() as u64) << 16 | (s.alpha.as_raw() as u64) << 24
+ }
+@@ -986,5 +1004,6 @@
+     out.rotation = d.rotation;
+     out.framebuffer_only = d.framebuffer_only != 0;
+     out.is_drawable = d.is_drawable != 0;
++    if let Some(swizzle) = swizzle_of(d.swizzle)? { out.swizzle = swizzle; }
+     Ok(out)
+ }
+@@ -1046,6 +1065,17 @@
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64, whole: bool)
+                                        -> *mut NmbTexture {
++    texture_view(texture, format, kind, levels, slices, whole, 0)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_texture_new_view_swizzle(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64,
++                                              swizzle: u64) -> *mut NmbTexture {
++    texture_view(texture, format, kind, levels, slices, false, swizzle)
++}
++
++fn texture_view(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64,
++                whole: bool, swizzle: u64) -> *mut NmbTexture {
+     guard(std::ptr::null_mut(), || {
+         let t = &get(texture)?.0;
+         let format = raw::<PixelFormat>(format, "pixel format")?;
+@@ -1058,7 +1088,11 @@
+             // SAFETY: the header's two words each.
+             let (l, s) = unsafe { (std::slice::from_raw_parts(levels, 2), std::slice::from_raw_parts(slices, 2)) };
+             let ranges = (l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?, s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?);
+-            t.new_texture_view_with_levels_slices(format, raw::<TextureType>(kind, "texture type")?, ranges.0, ranges.1)
++            let kind = raw::<TextureType>(kind, "texture type")?;
++            match swizzle_of(swizzle)? {
++                Some(channels) => t.new_texture_view_with_swizzle(format, kind, ranges.0, ranges.1, channels),
++                None => t.new_texture_view_with_levels_slices(format, kind, ranges.0, ranges.1),
++            }
+         };
+         Ok(boxed(NmbTexture(view.map_err(e("texture view"))?)))
+     })
+@@ -1106,6 +1140,7 @@
+             rotation: t.rotation(),
+             framebuffer_only: u64::from(t.framebuffer_only()),
+             is_drawable: u64::from(t.is_drawable()),
++            swizzle: swizzle_packed(t.swizzle()),
+         };
+         Ok(())
+     })
