@@ -3,7 +3,15 @@
 Standalone board package for running **macOS 27.3 (`26C5035r`, `Mac17,11`, `xnu-12377.121.6`, `arm64e`)** on the **Fyde Innovations Fydetab Duo** (Rockchip RK3588S, 4× Cortex-A76 + 4× Cortex-A55, ARMv8.2-A without hardware `FEAT_PAuth`, 8 GiB LPDDR4X, 12.35" 1600×2560 CSOT MIPI DSI0+DSC display).
 
 > [!CAUTION]
-> **Zero-Brick eMMC Redline**: Internal 256 GiB eMMC (`/dev/mmcblk0`, hosting FydeOS) is strictly disabled (`&emmc { status = "disabled"; };` in `dts/fydetabduo.dts`). All storage operations and LAN flashers strictly verify `/sys/block/mmcblk1/device/type == "SD"` and target removable microSD **Part 5 (`macos_userdata`)** without touching existing iPadOS Part 3 (`userdata`).
+> Keep the internal eMMC disabled. The removable SD card must report `SD` before the flasher opens it. The macOS data installer targets partition 5. Updating the shared ESP replaces partition 2. Preserve iPadOS data on partition 3 and the log ring on partition 4.
+
+## Hardware status
+
+[Boot 19.8](docs/boot19-8-desktop.md) passed host checks. Device results below refer to **Boot 19.7**, captured in `boot-71`.
+
+- The tablet reached the desktop with Mali rendering and VOP2 scanout. Finder dragging was still slow, the menu bar failed to reappear after login and the calendar widget was blank.
+- Wi-Fi scanned 34 access points. The final sample showed the link down with no traffic. The Bluetooth H4 transport exchanged data. Network access, Bluetooth pairing and CoreAudio playback still require macOS device tests.
+- For a normal desktop test on an existing dual-boot installation, use **4 · Desktop Log**. Avoid **6 · Reset Data**. The boot numbers in the notes identify build iterations. Log sequence numbers are shared with iPadOS.
 
 ## Architecture Highlights
 
@@ -21,7 +29,7 @@ Standalone board package for running **macOS 27.3 (`26C5035r`, `Mac17,11`, `xnu-
 
 ## Dual-Boot 256 GiB microSD Partition Map
 
-Preserves existing iPadOS 17.7.11 Part 1–4 byte-for-byte while adding Part 5 for macOS 27.3:
+Partition 5 occupies the free tail of the existing iPadOS card. Both systems use the ESP and log ring.
 
 | Part | Name | LBA Range (512 B) | Size | Purpose |
 |------|------|-------------------|------|---------|
@@ -35,6 +43,12 @@ Preserves existing iPadOS 17.7.11 Part 1–4 byte-for-byte while adding Part 5 f
 ## Build & Verification Workflow
 
 ### 1. Host Unit Tests & Guardrails
+
+Use Python 3.11 or newer for `tomllib`. Keep all proprietary inputs in local storage outside Git. Set `IPADOS_REPO` to the iPadOS checkout as seen by each build host. The firmware directory defaults to `.cache/firmware` in that checkout. Use `FYDETAB_MALI_CSFFW` and `FYDETAB_FW_DIR` for separate firmware locations.
+
+Prepare [the shared translator, Metal bridge and PanVK sources](docs/m2v-replay.md) before running the full suite. Rust tests require the bridge lockfile and a populated Cargo cache. Some tests use macOS IOSurface services.
+
+
 ```bash
 bash scripts/run-host-tests.sh
 ```
@@ -48,7 +62,7 @@ Produces prelinked `kernel.macho`, Tier-1 de-PAC'd `kernel.swpac.macho`, and re-
 ### 3. Userdata, Data Seed, Bootshim & 4-Gate ESP
 ```bash
 # 1. Build SHNGROOT userdata (OS + SystemOS + App) from UniversalMac_27.3_26C5035r_Restore.ipsw
-./unixnu build userdata -D "$PWD" --out "$OUT" --ipsw "$IPSW"
+"$UNIXNU/unixnu" build userdata -D "$PWD" --out "$OUT" --ipsw "$IPSW"
 
 # 2. Build the 64 GiB Data seed. Supply a private local account at build time.
 python3 scripts/make-macos-data-seed-linux.py \
@@ -58,8 +72,8 @@ python3 scripts/make-macos-data-seed-linux.py \
   --apfsprogs-dir "$CACHE/apfsprogs" --unixnu-dir "$UNIXNU" --sparse-tmp-dir /tmp --overwrite \
   "$CACHE/macos-data-64g.dbr"
 
-# 3. Build apfs_boot_util NGPUADD2 bootshim + 4-module owner TrustCache
-python3 scripts/build-macos-bootshim-and-trust.py --ipsw "$IPSW" --unixnu "$UNIXNU" --out-dir "$CACHE/bootshim"
+# 3. With the bridge and ICD built, assemble Metal, audio, desktop tools and bootshim
+python3 scripts/build-macos-metal-and-addon.py --ipsw "$IPSW" --unixnu "$UNIXNU" --out-dir "$CACHE/bootshim"
 
 # 4. Package 256 MiB standalone ESP + additive dual-boot bundle (4 hard verification gates)
 bash scripts/pack-fydetab-macos-esp.sh --publish
@@ -68,20 +82,24 @@ bash scripts/pack-fydetab-macos-esp.sh --publish
 > [!NOTE]
 > The seed skips Setup Assistant, uses the Asia/Shanghai time zone and registers the folio as an ANSI keyboard. The supplied local account is an administrator (UID 501). Keep account details and the generated Data image private. The seed tool receives the account through a command-line argument, so run it on a trusted build host.
 
-### 4. Non-Destructive LAN Flash (from FydeOS on Fydetab Duo)
-Serve the published artifacts directory over HTTP (e.g. port `18766`, separate from iPadOS's `18765`), then on Fydetab Duo FydeOS:
-```bash
-# Flash macOS SHNGROOT into Part 5 macos_userdata (iPadOS Part 3 untouched)
-curl -fsSL http://<HOST_IP>:18766/fydeos-lan-flash-macos.sh | sudo bash -s -- http://<HOST_IP>:18766 userdata
+### 4. Update an existing dual-boot installation
 
-# Add macOS 27.3 entries alongside existing iPadOS entries in Part 2 ESP
-curl -fsSL http://<HOST_IP>:18766/fydeos-lan-flash-macos.sh | sudo bash -s -- http://<HOST_IP>:18766 dualboot
+The macOS packager publishes its payload directory and menu fragment. Run the iPadOS board's `pack-fydetabduo-esp.sh --publish` with the matching macOS directory to verify and merge both systems. Check the current dual-boot manifest and verify the complete download before using a trusted LAN server's `/esp` helper. This updates only the shared ESP. Initial macOS data installation is a separate operation. See the [partition map](#dual-boot-256-gib-microsd-partition-map) before provisioning a new card.
+
+### Initial installation only
+
+The separate macOS installer uses a trusted host serving the standalone artifacts on port 18766. Its `userdata` mode provisions partition 5 and its `dualboot` mode adds macOS to the ESP. Run these steps only when provisioning an appropriate card. Do not run `userdata` for routine updates.
+
+```bash
+host="${HOST_IP:?Set HOST_IP}:18766"
+curl -fsSL "http://$host/fydeos-lan-flash-macos.sh" | sudo bash -s -- "http://$host" userdata
+curl -fsSL "http://$host/fydeos-lan-flash-macos.sh" | sudo bash -s -- "http://$host" dualboot
 ```
 
-## Roadmap
+## Device notes
 
-- **Milestone 1 (Complete in this tree)**: Full `arm64e` + 3-tier SW-PAC kernel, 64 GiB persistent APFS Data seed, verified `OS`+`SystemOS`+`App` `SHNGROOT`, `apfs_boot_util` bootshim + owner TrustCache, 4-gate verified standalone ESP + additive dual-boot bundle, GOP 60 Hz CPU-present desktop, folio keyboard/touchpad + Himax touch + volume keys + RTC/battery/audio/DVFS.
-- **Milestone 2 (Planned)**:
-  - **Mali-G610 Metal Acceleration**: Port `Ken-u/Mali` kernel driver (`IOGraphicsFamily::IOAccelerator` 272-slot `26C5035r` subclass) + macOS `/Library/GPUBundles/NativeMaliMetal.bundle` (PanVK + `metal2vulkan` fat-LTO + 8 MiB compiler stack offload) + `FydetabVopDirect` zero-copy VOP2 scanout.
-  - **AP6275P Wi-Fi (`BCM43752A2`)**: Wire `FydetabWifi` (`14e4:449d`) FullMAC MsgBuf TX/RX and Apple80211 user client into `FydetabEthernet` (`en0`).
-  - **macOS CoreAudio HAL (`Evb10Audio.driver`)**: Bundle macOS `arm64` CoreAudio HAL plug-in for `FydetabAudio` into `NGPUADD2` + owner TrustCache.
+- [Login and kernel stack recovery](docs/boot13-login-stack.md)
+- [Desktop memory pressure](docs/boot15-desktop-memory.md)
+- [Graphics stalls](docs/boot18-desktop-stall.md)
+- [Wireless and desktop integration](docs/boot19-desktop-wireless.md)
+- [Boot 19.8 test procedure and open issues](docs/boot19-8-desktop.md)
