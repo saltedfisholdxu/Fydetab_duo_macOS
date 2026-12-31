@@ -17,7 +17,8 @@ def stage(source: Path, output: Path) -> None:
         dst.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(source / relative, dst)
     for name in ("0001-macos-texture-swizzle.patch", "0002-macos-extern-functions.patch",
-                 "0004-macos-device-oom-log-rate.patch", "0005-macos-specialized-name.patch"):
+                 "0004-macos-device-oom-log-rate.patch", "0005-macos-specialized-name.patch",
+                 "0011-macos-weather-render-constants.patch"):
         subprocess.run(["patch", "-p1", "-F", "0", "-f", "-i", str(PATCHES / name)],
                        cwd=output, check=True)
 

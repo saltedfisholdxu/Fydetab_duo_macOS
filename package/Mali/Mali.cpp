@@ -62,7 +62,7 @@ static constexpr const char kMacOsDefaultGrant[] =
     "MenuBarAgent,Installer Progress,"
     "MTLCompilerService,com.apple.WebKit.GPU,com.apple.WebKit.WebContent,"
     "WindowManager,WallpaperImageExtension,WallpaperVideoExtension,WallpaperAerialsExtension,"
-    "Preview,QuickLookUIService,Activity Monitor,replayd,Notes,Calendar,Maps,Photos,Music,"
+    "Preview,QuickLookUIService,Activity Monitor,replayd,Notes,Calendar,Weather,Maps,Photos,Music,"
     "TextInputMenuAgent,CursorUIViewService,com.apple.dock.extra,"
     "Mail,VTDecoderXPCService,Siri AI,avconferenced";
 static_assert(sizeof(kMacOsDefaultGrant) <= 1024, "kMacOsDefaultGrant exceeds grant buffer");

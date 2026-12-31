@@ -431,7 +431,8 @@ __attribute__((constructor)) void bundleLoaded() {
         return;
     }
     if (!prog || (strcmp(prog, "WindowServer") != 0 && !clientProcess())) {
-        mlog("metal: b19 %s skipped (not in clientProcess)", (prog && *prog) ? prog : "?");
+        // mlog opens the Mali user client itself. An ineligible process
+        // must not open that connection merely to announce that it skipped it.
         return;
     }
     if (!strcmp(prog, "iconservicesagent") || !strcmp(prog, "WindowServer"))
@@ -500,7 +501,7 @@ __attribute__((constructor)) void bundleLoaded() {
         "MTLCompilerService", "com.apple.WebKit.GPU", "com.apple.WebKit.WebContent",
         "WindowManager", "WallpaperImageExtension", "WallpaperVideoExtension",
         "WallpaperAerialsExtension", "Preview", "QuickLookUIService",
-        "Activity Monitor", "replayd", "Notes", "Calendar", "Maps", "Photos", "Music"
+        "Activity Monitor", "replayd", "Notes", "Calendar", "Weather", "Maps", "Photos", "Music"
     };
     for (const char *name : names)
         if (strcmp(prog, name) == 0)

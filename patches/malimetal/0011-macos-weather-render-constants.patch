@@ -1,0 +1,47 @@
+--- a/frontend/NativeBridgeMetalFrontend.mm
++++ b/frontend/NativeBridgeMetalFrontend.mm
+@@ -4568,14 +4568,41 @@
+  if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+- NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);gTimePipeline.add(pipelineBegan);
++ NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);
++ // Only Weather's render path demonstrated this refusal on the tablet.
++ // Snapshot the error before either stage touches the bridge's thread-local
++ // error. Retain rebuilt functions through reflection (the descriptor borrows
++ // their handles), without copying its linked vectors or changing d.
++ NSString *failure = nil;
++ __attribute__((objc_precise_lifetime)) NBFunction *retryV = nil, *retryF = nil;
++ if(!handle) {
++  failure = lastError();
++  if(!strcmp(getprogname(),"Weather") &&
++     [failure hasPrefix:@"render pipeline: Compile(NeedsInput(FunctionConstant { index: "]) {
++   NBFunction *v=(NBFunction *)d.vertexFunction, *f=(NBFunction *)d.fragmentFunction;
++   retryV=(NBFunction *)[v.library nb_newFunctionWithName:v.name constantValues:v.constantValues zeroRest:YES error:nil];
++   if(retryV.handle && f)
++    retryF=(NBFunction *)[f.library nb_newFunctionWithName:f.name constantValues:f.constantValues zeroRest:YES error:nil];
++   const bool ready=retryV.handle && (!f || retryF.handle);
++   if(ready) {
++    p->vertex=retryV.handle;
++    p->fragment=retryF.handle;
++    handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);
++    if(!handle)failure=lastError();
++   }
++   static std::atomic<unsigned> notices{0};
++   if(notices.fetch_add(1)<24)
++    forwardConsole(handle?"weather-fc: retry accepted":ready?"weather-fc: retry refused":"weather-fc: rebuild unavailable");
++  }
++ }
++ gTimePipeline.add(pipelineBegan);
+  if(handle && reflection && wantsReflection(options))*reflection=(MTLRenderPipelineReflection *)renderReflection(p);
+  delete p;
+- journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
++ journalRenderPipeline(d,pipelineBegan,handle?nullptr:failure.UTF8String,gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
+  if(!handle) {
+   // The tail of the text (what a client's problem row keeps) names the fragment function, the linked functions given and the compiler's
+   // state: a missing linked function there is RenderBox's stitched custom_blend, which needs the compiler.
+-  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu private %lu preloaded %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
++  NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu private %lu preloaded %lu stitched %u/%u compiler %s",failure,d.fragmentFunction.name,
+       (unsigned long)d.fragmentLinkedFunctions.functions.count,(unsigned long)d.fragmentLinkedFunctions.privateFunctions.count,
+       (unsigned long)d.fragmentPreloadedLibraries.count,gStitchMade.load(),gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
+   static std::atomic<int> told{0};

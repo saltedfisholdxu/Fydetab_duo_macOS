@@ -23,11 +23,14 @@ REQUIRED_ADDED = {
     "CursorUIViewService",
     "com.apple.dock.extra",
     "Mail",
+    "Weather",
     "VTDecoderXPCService",
     "Siri AI",
     "avconferenced",
 }
 FORBIDDEN = {
+    "WeatherWidget",
+    "WeatherHelper",
     "talagent",
     "talagentd",
     "WidgetRenderer_Default",
@@ -185,8 +188,8 @@ static void resetCounts() {
 
 int main(void) { @autoreleasepool {
     // 1. Denied processes (including the 9 Boot #19.4 idle/broken clients removed in #19.5):
-    //    bundleLoaded skips ALL side effects and logs skipped; allocWithZone returns nil.
-    for (const char *denied : {"DockHelper", "talagentd", "Problem Reporter", "UnknownHelper",
+    //    bundleLoaded skips ALL side effects including mlog; allocWithZone returns nil.
+    for (const char *denied : {"WeatherHelper", "WeatherWidget", "DockHelper", "talagentd", "Problem Reporter", "UnknownHelper",
                                "WidgetRenderer_Default", "WidgetRenderer_Activities",
                                "ScreenTimeWidgetExtension", "Fydetab", "TextInputSwitcher",
                                "Wallpaper", "SecurityPrivacyExtension", "Wi-Fi", "Bluetooth"}) {
@@ -194,7 +197,7 @@ int main(void) { @autoreleasepool {
         gProg = denied;
         bundleLoaded();
         assert(gNarrowCalls == 0 && gFaultCalls == 0 && gUncaughtSetCalls == 0);
-        assert(gLogs.size() == 1 && gLogs[0].find("skipped (not in clientProcess)") != std::string::npos);
+        assert(gLogs.empty());  // Even mlog() opens an accelerator connection.
 
         id d = [[NativeMaliMetalDevice alloc] initWithAcceleratorPort:0x1234];
         assert(d == nil && gOpenDeviceCalls == 0);
@@ -235,7 +238,7 @@ int main(void) { @autoreleasepool {
 
     // 4. Allowed core clients (including NotificationCenter, MenuBarAgent, Mail, Finder):
     //    full init + zero crash on port==0 or valid port + shell cleanly disposed (no kept array).
-    for (const char *ok : {"NotificationCenter", "MenuBarAgent", "Installer Progress", "Mail",
+    for (const char *ok : {"Weather", "NotificationCenter", "MenuBarAgent", "Installer Progress", "Mail",
                            "VTDecoderXPCService", "TextInputMenuAgent", "CursorUIViewService",
                            "com.apple.dock.extra", "Siri AI", "avconferenced", "Finder"}) {
         resetCounts();

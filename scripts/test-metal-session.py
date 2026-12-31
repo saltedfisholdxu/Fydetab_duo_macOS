@@ -91,11 +91,11 @@ int main(int argc,char **) {@autoreleasepool{
    termValue=nullptr;
    proc="SecurityAgent";assert(clientProcess()==!strcmp(login,"1"));
    proc="iconservicesagent";assert(clientProcess()==(strcmp(icon,"0")!=0));
-   for(auto regular: {"loginwindow","Finder","Dock","WallpaperAgent","NotificationCenter"}) {
+   for(auto regular: {"Weather","loginwindow","Finder","Dock","WallpaperAgent","NotificationCenter"}) {
     proc=regular;assert(clientProcess());
    }
    if(!*grant) {
-    for(auto dropped: {"Fydetab","TextInputSwitcher","Bluetooth","Wi-Fi",
+    for(auto dropped: {"WeatherHelper","WeatherWidget","Fydetab","TextInputSwitcher","Bluetooth","Wi-Fi",
                        "SecurityPrivacyExtension","Wallpaper","WidgetRenderer_Default",
                        "WidgetRenderer_Activities","ScreenTimeWidgetExtension"}) {
      proc=dropped;assert(!clientProcess());
@@ -113,6 +113,8 @@ int main(int argc,char **) {@autoreleasepool{
   {"NotificationCenter", nullptr, nullptr, true, false},
   {"loginwindow", nullptr, nullptr, true, false},
   {"Finder", nullptr, nullptr, true, false},
+  {"Weather", nullptr, nullptr, true, false},
+  {"WeatherWidget", nullptr, nullptr, false, false},
   {"Terminal", "1", nullptr, true, false},
   {"Terminal", nullptr, nullptr, false, false},
   {"Terminal", "0", nullptr, false, false},
@@ -138,7 +140,7 @@ int main(int argc,char **) {@autoreleasepool{
   }
  }
  termValue=loginValue=genericValue=nullptr;
- puts("PASS: 520 CA combinations (WindowServer + Metal clients specialized-only + skipped untouched + rollback)");
+ puts("PASS: 600 CA combinations (WindowServer + Metal clients specialized-only + skipped untouched + rollback)");
  // Verify bounded NotificationCenter texture/IOSurface telemetry (<=8 tex/heap + <=8 iosurf = 16 max).
  {
   MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:340 height:340 mipmapped:NO];
