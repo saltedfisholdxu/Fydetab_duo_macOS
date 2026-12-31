@@ -7,10 +7,12 @@ Standalone board package for running **macOS 27.3 (`26C5035r`, `Mac17,11`, `xnu-
 
 ## Hardware status
 
-[Boot 19.8](docs/boot19-8-desktop.md) passed host checks. Device results below refer to **Boot 19.7**, captured in `boot-71`.
+[Boot 19.14](docs/boot19-14-desktop.md) passed host checks and initial hardware verification on `boot-86`.
 
-- The tablet reached the desktop with Mali rendering and VOP2 scanout. Finder dragging was still slow, the menu bar failed to reappear after login and the calendar widget was blank.
-- Wi-Fi scanned 34 access points. The final sample showed the link down with no traffic. The Bluetooth H4 transport exchanged data. Network access, Bluetooth pairing and CoreAudio playback still require macOS device tests.
+- Power adapter plug-in switches the macOS Battery settings and menu bar indicator (`Charging: 61%`, `11191 -> 11668 mV`), hardware volume buttons drive live CoreAudio volume (`937 -> 0 -> 125/1000`), two-finger scrolling works in Finder (`boot-85` `gestures=0xf`), the unlocked landscape wallpaper fits properly, and Weather displays normally.
+- Kernel `PWM14` brightness probe reads the UEFI initial level (`brightness=79%`), while manual 10%–100% control is exposed under the `Fydetab` menu bar submenu (`Battery & Brightness`); the native macOS System Settings display brightness slider remains disabled. Speaker audio playback was not audibly tested in the office session.
+- Open items: Wi-Fi auto-reconnect across reboots (manual join still required after each boot), native display brightness integration, desktop widget content, lock-screen wallpaper stretch, and `sync` overhead (`~9.4 ms` median) in landscape CW90 scanout. Entry 3 retains portrait scanout.
+- Ctrl+C interrupts jobs in both terminals. Boot 19.11 recorded Shift reaching HID. Actual uppercase and punctuation output remains unconfirmed.
 - For a normal desktop test on an existing dual-boot installation, use **4 · Desktop Log**. Avoid **6 · Reset Data**. The boot numbers in the notes identify build iterations. Log sequence numbers are shared with iPadOS.
 
 ## Architecture Highlights
@@ -103,3 +105,9 @@ curl -fsSL "http://$host/fydeos-lan-flash-macos.sh" | sudo bash -s -- "http://$h
 - [Graphics stalls](docs/boot18-desktop-stall.md)
 - [Wireless and desktop integration](docs/boot19-desktop-wireless.md)
 - [Boot 19.8 test procedure and open issues](docs/boot19-8-desktop.md)
+- [Boot 19.9 terminal and widget checks](docs/boot19-9-desktop.md)
+- [Boot 19.10 Control delivery and Weather diagnostics](docs/boot19-10-desktop.md)
+- [Boot 19.11 Shift, rotation, Weather and shutdown](docs/boot19-11-desktop.md)
+- [Boot 19.12 Landscape scanout and widget follow-up](docs/boot19-12-desktop.md)
+- [Boot 19.13 Landscape performance, gestures, login wallpaper and widgets](docs/boot19-13-desktop.md)
+- [Boot 19.14 Battery status, panel brightness and stereo speaker test](docs/boot19-14-desktop.md)

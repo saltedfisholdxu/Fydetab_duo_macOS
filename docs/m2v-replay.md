@@ -74,9 +74,10 @@ lack that object. The iPadOS board revision uses a 64-digit Git object ID.
   work root.
 - `scripts/build-macos-bridge.sh` calls `scripts/stage_macos_metal.py`.
   The staging helper copies six files from MaliMetal's `metal-plugin/` and
-  applies macOS **0001, 0002, 0004, 0005** for texture swizzling, external
-  functions, device OOM log throttling and specialized names. The skipped
-  number is intentional in the script. The plugin stages the same ABI.
+  applies macOS **0001, 0002, 0004, 0005, 0011** for texture swizzling,
+  external functions, device OOM log throttling, specialized names and
+  a single Weather render retry for missing function constants. Patch
+  0011 belongs to the frontend. The plugin stages the same ABI.
 - The bridge copies `Cargo.toml` and `crates/` into a private directory.
   There it applies macOS **0006, 0007, 0008, 0009, 0010** for private
   aliases, compiler throttling and pipeline feedback, progress reporting,
