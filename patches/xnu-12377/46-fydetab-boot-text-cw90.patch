@@ -1,0 +1,197 @@
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1333,12 +1333,126 @@
+ #endif /* !CONFIG_VC_PROGRESS_WHITE */
+ 
+ static int vc_acquire_delay = kProgressAcquireDelay;
+ 
++/* Fydetab CW90: rotate text cells only, never the GOP mapping or scanout. */
++static int
++vc_fy_cw(void)
++{
++	return vinfo.v_width == 1600 && vinfo.v_height == 2560 &&
++	       vinfo.v_rowbytes == 6400 && vinfo.v_depth == 32 && !vinfo.v_rotate;
++}
++
++static void
++vc_fy_grid(void)
++{
++	vinfo.v_rows = vinfo.v_width / ISO_CHAR_HEIGHT;
++	vinfo.v_columns = vinfo.v_height / ISO_CHAR_WIDTH;
++}
++
++/* Logical (x, y) maps to (width - 1 - y, x). Visit contiguous pixels
++ * within a scanline, including during early boot and lockless panic output. */
++static void
++vc_fy_paint(unsigned int xx, unsigned int yy, unsigned char ch, int attrs, int invert, unsigned char previous)
++{
++	if (!vinfo.v_baseaddr || xx >= vinfo.v_height / ISO_CHAR_WIDTH ||
++	    yy >= vinfo.v_width / ISO_CHAR_HEIGHT) {
++		return;
++	}
++	const unsigned char *glyph = iso_font + ch * ISO_CHAR_HEIGHT;
++	uint32_t *fb = (uint32_t *)vinfo.v_baseaddr;
++	for (unsigned int x = 0; x < ISO_CHAR_WIDTH; ++x) {
++		uint32_t *end = fb + (xx * ISO_CHAR_WIDTH + x + 1) * vinfo.v_width - yy * ISO_CHAR_HEIGHT;
++		unsigned int mask = 1u << x;
++		if (attrs & ATTR_BOLD) {
++			mask |= mask >> 1;
++		}
++		for (unsigned int y = 0; y < ISO_CHAR_HEIGHT; ++y) {
++			--end;
++			if (invert) {
++				*end = ~*end;
++				continue;
++			}
++			/* Plain cells with unchanged colors only need changed pixels. */
++			if (previous && !((glyph[y] ^ iso_font[previous * ISO_CHAR_HEIGHT + y]) & mask)) {
++				continue;
++			}
++			int ink = (glyph[y] & mask) != 0;
++			if (attrs & ATTR_REVERSE) {
++				ink = !ink;
++			}
++			if ((attrs & ATTR_UNDER) && y == ISO_CHAR_HEIGHT - 1) {
++				ink = !ink;
++			}
++			*end = ink ? vc_color_fore : vc_color_back;
++		}
++	}
++}
++
++static void
++vc_fy_clear(unsigned int xx, unsigned int yy, unsigned int top, unsigned int bottom, int which)
++{
++	if (!vinfo.v_baseaddr || top >= bottom || bottom > vinfo.v_width / ISO_CHAR_HEIGHT) {
++		return;
++	}
++	if (which == 0 || which == 1) {
++		if (yy < top || yy >= bottom || xx >= vinfo.v_height / ISO_CHAR_WIDTH) {
++			return;
++		}
++		gc_clear_line(xx, yy, which);
++		if (which == 0) {
++			top = yy + 1;
++		} else {
++			bottom = yy;
++		}
++	} else if (which != 2) {
++		return;
++	}
++	const unsigned int first = vinfo.v_width - bottom * ISO_CHAR_HEIGHT;
++	const unsigned int last = vinfo.v_width - top * ISO_CHAR_HEIGHT;
++	for (unsigned int i = 0; i < vinfo.v_height; ++i) {
++		uint32_t *row = (uint32_t *)vinfo.v_baseaddr + i * vinfo.v_width;
++		for (unsigned int j = first; j < last; ++j) {
++			row[j] = vc_color_back;
++		}
++	}
++}
++
++static void
++vc_fy_scroll(int num, unsigned int top, unsigned int bottom, int down)
++{
++	if (!vinfo.v_baseaddr || top >= bottom || bottom > vinfo.v_width / ISO_CHAR_HEIGHT ||
++	    num <= 0 || (unsigned int)num >= bottom - top) {
++		return;
++	}
++	const unsigned int start = vinfo.v_width - bottom * ISO_CHAR_HEIGHT;
++	const unsigned int shift = (unsigned int)num * ISO_CHAR_HEIGHT;
++	const unsigned int count = (bottom - top) * ISO_CHAR_HEIGHT - shift;
++	for (unsigned int i = 0; i < vinfo.v_height; ++i) {
++		uint32_t *row = (uint32_t *)vinfo.v_baseaddr + i * vinfo.v_width + start;
++		/* Increasing text rows move left on the physical display. */
++		if (down) {
++			for (unsigned int j = 0; j < count; ++j) {
++				row[j] = row[j + shift];
++			}
++		} else {
++			for (unsigned int j = count; j > 0; --j) {
++				row[j - 1 + shift] = row[j - 1];
++			}
++		}
++	}
++}
++/* End Fydetab CW90 */
++
+ static void
+ vc_clear_screen(unsigned int xx, unsigned int yy, unsigned int scrreg_top,
+     unsigned int scrreg_bottom, int which)
+ {
++	if (vc_fy_cw()) {
++		vc_fy_clear(xx, yy, scrreg_top, scrreg_bottom, which);
++		return;
++	}
++
+ 	uint32_t *p, *endp, *row;
+ 	int      linelongs, col;
+ 	int      rowline, rowlongs;
+ 
+@@ -1553,8 +1667,13 @@
+ static void
+ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+     unsigned char ch_previous, int attrs_previous)
+ {
++	if (vc_fy_cw()) {
++		vc_fy_paint(xx, yy, ch, attrs, 0, (attrs || attrs_previous) ? 0 : ch_previous);
++		return;
++	}
++
+ 	uint32_t *theChar;
+ 	uint32_t *theCharPrevious;
+ 	uint32_t *where;
+ 	int i;
+@@ -1709,8 +1828,13 @@
+ 
+ static void
+ vc_reverse_cursor(unsigned int xx, unsigned int yy)
+ {
++	if (vc_fy_cw()) {
++		vc_fy_paint(xx, yy, 0, 0, 1, 0);
++		return;
++	}
++
+ 	uint32_t *where;
+ 	int line, col;
+ 
+ 	if (!vinfo.v_depth) {
+@@ -1743,8 +1867,13 @@
+ 
+ static void
+ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ {
++	if (vc_fy_cw()) {
++		vc_fy_scroll(num, scrreg_top, scrreg_bottom, 1);
++		return;
++	}
++
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+ 	if (!vinfo.v_depth) {
+ 		return;
+@@ -1777,8 +1906,13 @@
+ 
+ static void
+ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
+ {
++	if (vc_fy_cw()) {
++		vc_fy_scroll(num, scrreg_top, scrreg_bottom, 0);
++		return;
++	}
++
+ 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
+ 
+ 	if (!vinfo.v_depth) {
+ 		return;
+@@ -2803,8 +2937,11 @@
+ vc_initialize(__unused struct vc_info * vinfo_p)
+ {
+ 	vinfo.v_rows = vinfo.v_height / ISO_CHAR_HEIGHT;
+ 	vinfo.v_columns = vinfo.v_width / ISO_CHAR_WIDTH;
++	if (vc_fy_cw()) {
++		vc_fy_grid();
++	}
+ 	vinfo.v_rowscanbytes = ((vinfo.v_depth + 7) / 8) * vinfo.v_width;
+ 	vc_uiscale = vinfo.v_scale;
+ 	if (vc_uiscale > kMaxProgressData) {
+ 		vc_uiscale = kMaxProgressData;

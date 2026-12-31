@@ -516,9 +516,14 @@ for label, old, new in nld_patches:
     nld_src_text = nld_src_text.replace(old, new, 1)
 require("withRange(0xae01000" not in nld_src_text, "NativeLegacyDisplay staged source still maps Qualcomm 0xae01000")
 nld_src_staged.write_text(nld_src_text, encoding="utf-8")
+# The macOS presenter uses the board-adjusted single-layer backend above.
+# Never patch the shared GopFramebuffer checkout in place.
+subprocess.run(["patch", "--batch", "--forward", "-F", "0", "-p1", "-i",
+                str(DEVICE / "patches/unixnu/folio-cw90.patch")], cwd=nld_stage_dir, check=True)
 
 nld_o = FP / "NativeLegacyDisplay.o"
-cxx(nld_src_staged, nld_o, extra=("-DNATIVE_LEGACY_MACOS=1", "-I", str(OUT), "-I", str(gop_dir)))
+cxx(nld_src_staged, nld_o, extra=("-DNATIVE_LEGACY_MACOS=1", "-I", str(OUT), "-I", str(gop_dir),
+                               "-I", str(DEVICE / "package/FydetabVopDirect")))
 objs.append(stage_late(nld_o, "NativeLegacyDisplay.cpp"))
 
 nld_raw, nld_syms, nld_vt, nld_vsec, compiled_483 = parse_obj_syms_and_vtable(nld_o, "__ZTV19NativeLegacyDisplay", 483)

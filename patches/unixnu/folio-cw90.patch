@@ -1,0 +1,231 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -16,4 +16,9 @@
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <kern/thread.h>
++#define FYDETAB_FOLIO_THREADS 1
++#include "FolioScanout.h"
++extern "C" bool fydetab_vop_scanout_available(uint32_t iova);
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOUserClient.h>
+@@ -1117,4 +1122,11 @@
+     IOInterruptEventSource *fenceWakeSource=nullptr;
+     bool directOn=false,directBoot=true;
++    bool folioCW=false;
++    uint32_t folioSamples=0;
++    uint8_t folioSkips=0,folioRejected=0;
++    void panelDimensions(uint32_t &w,uint32_t &h) {
++        if(folioCW){w=folio::panelW;h=folio::panelH;}
++        else getDisplayDimensions(&w,&h);
++    }
+     IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
+     bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
+@@ -1237,5 +1249,5 @@
+         mdp=nullptr;
+         {
+-            uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
++            uint32_t w=0,h=0;panelDimensions(w,h);
+             if(ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+                 backendActive=true;
+@@ -1254,5 +1266,5 @@
+         if(!hasDpuLayersArg)dpuLayers=(backendActive && ops)?nativeDpuBackendDefaultLayers(ops):1u;
+         if(dpuLayers>native_dpu::kMaxLayers)dpuLayers=native_dpu::kMaxLayers;
+-        const bool wantMulti=backendActive && ops && (ops->capabilities & native_dpu::kCapMultiLayer) && dpuLayers>1u;
++        const bool wantMulti=!folioCW && backendActive && ops && (ops->capabilities & native_dpu::kCapMultiLayer) && dpuLayers>1u;
+         const uint32_t pagesCap=wantMulti?native_dpu::kMaxSlotPages:8192u;
+         directPages=static_cast<uint64_t *>(IOMallocData(size_t(pagesCap)*sizeof(uint64_t)));
+@@ -1296,5 +1308,5 @@
+         gopSurfaceFence=(sfMode!=0);
+         unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));
+-        gopDirectPipeline=(pipeMode!=0);
++        gopDirectPipeline=!folioCW && (pipeMode!=0);
+         unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));
+         gopFenceIrq=(irqMode!=0);
+@@ -1412,5 +1424,5 @@
+             if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+                 if(ops->present) {
+-                    uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
++                    uint32_t w=0,h=0;panelDimensions(w,h);
+                     native_dpu::LayerDesc layer={};
+                     layer.active=true;
+@@ -2481,4 +2493,11 @@
+                 for(unsigned k=0;k<kDirectSlots;++k) {
+                     if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(k,0u);
++                    DirectSlot &s=d->directSlots[k];
++                    if(d->folioCW && s.memory && fydetab_vop_scanout_available(s.iova)) {
++                        s.memory->complete();
++                        OSSafeReleaseNULL(s.memory);
++                        OSSafeReleaseNULL(s.surface);
++                        s={};
++                    }
+                 }
+             }
+@@ -2742,5 +2761,5 @@
+             if((plan.background & 0x00ffffffu)==0u) {
+                 PE_Video blank={};
+-                uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
++                uint32_t bw=0,bh=0;panelDimensions(bw,bh);
+                 const uint64_t blankLength=uint64_t(bw)*bh*4;
+                 if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+@@ -2953,4 +2972,71 @@
+         return true;
+     }
++    // Reuse the one-layer IOMMU mapper. In this mode only our portrait
++    // buffers ever enter directSlots. Normally two suffice. A third is
++    // allowed when a late latch still pins the previous scanout.
++    int folioSlot() {
++        unsigned allocated=0;
++        for(unsigned k=0;k<kDirectSlots;++k) {
++            const auto &s=directSlots[k];
++            if(!s.memory)continue;
++            ++allocated;
++            if(!isSlotPinned(int(k)) && fydetab_vop_scanout_available(s.iova))return int(k);
++        }
++        if(allocated>=3)return -1;
++        const IOOptionBits opts=static_cast<IOOptionBits>(kIODirectionInOut) |
++                                static_cast<IOOptionBits>(kIOMemoryMapperNone);
++        auto *buffer=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,opts,folio::bytes,4096);
++        if(!buffer)return -1;
++        // A linear target has no IOSurface compression companion. The slot
++        // retains both references and holds the prepared mapping until stop.
++        const int k=directSlot(buffer,buffer,folio::panelW,folio::panelH,true);
++        buffer->release();
++        if(k<0 || isSlotPinned(k) || !fydetab_vop_scanout_available(directSlots[k].iova))return -1;
++        return k;
++    }
++    int copyFolio(IOMemoryDescriptor *memory,uint64_t allocation,uint64_t stride,
++                  const uint32_t *src,const uint32_t *dst,bool half,unsigned &reason) {
++        reason=2;
++        const int k=folioSlot();
++        if(k<0)return -1;
++        reason=3;
++        auto *buffer=OSDynamicCast(IOBufferMemoryDescriptor,directSlots[k].memory);
++        auto *out=buffer?static_cast<uint32_t *>(buffer->getBytesNoCopy()):nullptr;
++        if(!out || allocation>UINT32_MAX)return -1;
++        // The Mali fence has completed. Read the source via a cacheable
++        // view, then make the CPU's rotated stores visible to VOP2.
++        const unsigned n=folioSamples;
++        const bool sample=n<4 || n==63 || n==127 || n==255 || (n<8192 && (n&511)==511);
++        const uint64_t start=sample?nowUs():0;
++        reason=4;
++        IOMemoryMap *view=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++        if(!view || !view->getVirtualAddress() || view->getLength()<allocation) {
++            OSSafeReleaseNULL(view);return -1;
++        }
++        const auto va=view->getVirtualAddress();
++        const uint64_t mapped=sample?nowUs():0;
++        flush_dcache64((addr64_t)va,(unsigned)allocation,false);
++        const uint64_t synced=sample?nowUs():0;
++        unsigned helped=0;
++        const bool ok=folio::rotateCW(out,buffer->getLength(),reinterpret_cast<const void *>(va),
++                                      allocation,stride,src,dst,half,half?halfTable():nullptr,&helped);
++        const uint64_t rotated=sample?nowUs():0;
++        OSSafeReleaseNULL(view);
++        reason=5;
++        if(!ok)return -1;
++        const uint64_t released=sample?nowUs():0;
++        flush_dcache64((addr64_t)out,folio::bytes,false);
++        __asm__ volatile("dsb sy" ::: "memory");
++        if(n<8192)++folioSamples;
++        if(sample) {
++            const uint64_t end=nowUs();
++            IOLog("FydetabDisplay: cw90 slot=%u copy_us=%llu frame=%u map=%llu sync=%llu rotate=%llu unmap=%llu clean=%llu helped=%u\n",
++                  unsigned(k),(unsigned long long)(end-start),n+1,(unsigned long long)(mapped-start),
++                  (unsigned long long)(synced-mapped),(unsigned long long)(rotated-synced),
++                  (unsigned long long)(released-rotated),(unsigned long long)(end-released),helped);
++        }
++        return k;
++    }
++
+     void kickOnce() {
+         unsigned enabled=1;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+@@ -2980,5 +3066,5 @@
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+-            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
++            uint32_t bw=0,bh=0;panelDimensions(bw,bh);
+             uint64_t blankLength=(uint64_t)bw*bh*4;
+             if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+@@ -3026,6 +3112,7 @@
+            !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
+            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+-           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
++           video.v_width!=(folioCW?height:width) || video.v_height!=(folioCW?width:height) ||
++           video.v_depth!=32 || video.v_rotate ||
++           !native_legacy_surface_bounds(video.v_width,video.v_height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+@@ -3038,5 +3125,5 @@
+         }
+         noteSurface(surface,memory);
+-        if(half) {
++        if(half && !folioCW) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+@@ -3061,12 +3148,29 @@
+             obsSet(6,format);obsSet(7,planes);
+         }
+-        if(nativeFull && directOn && !half && !gpuBypass && !latchRequest) {
+-            const int slot=directSlot(surface,memory);
+-            if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
++        if(folioCW || (nativeFull && directOn && !half && !gpuBypass && !latchRequest)) {
++            int slot=-1;
++            if(folioCW) {
++                unsigned reason=1;
++                if(directOn && backendActive && fenceTimer && !ml && !latchRequest && !gpuBypass) {
++                    if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
++                    slot=copyFolio(memory,allocation,sourceStride,srcRect,dstRect,half,reason);
++                }
++                // Never let an unrotated surface reach the physical layer,
++                // even when the mapping or the allocation fails.
++                if(slot<0) {
++                    if(folioSkips<4) {++folioSkips;IOLog("FydetabDisplay: cw90 skip=%u\n",reason);}
++                    native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++                    transferred=true;finishTransfer(request,true,mach_absolute_time());return;
++                }
++                sourceStride=folio::pitch;
++            } else {
++                slot=directSlot(surface,memory);
++                if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
++            }
+             if(slot>=0) {
+                 if(phase1) {
+                     bool obs5Valid=false, readErr=false;
+                     if(!directSlots[slot].ubwc.active) {
+-                        sampleSurfaceDigest(directSlots[slot].memory, sourceStride, width, height,
++                        sampleSurfaceDigest(directSlots[slot].memory, sourceStride, folioCW?height:width, folioCW?width:height,
+                                             &pendingContentHash, &pendingObs5FrameId, &obs5Valid, &readErr);
+                     }
+@@ -3707,4 +3811,8 @@
+             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+         else removeValidated(request);
++        if(folioCW && !accepted && request && folioRejected<4) {
++            ++folioRejected;
++            IOLog("FydetabDisplay: cw90 rejected=%u dims=%ux%u\n",reason,word(kRequestDims),word(kRequestDims+4));
++        }
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }
+@@ -3762,10 +3870,17 @@
+                    mapping->getLength()==video.v_rowBytes*video.v_height;
+         if(valid) {
+-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
++            unsigned cw=0;
++            PE_parse_boot_argn("fy-cw",&cw,sizeof(cw));
++            folioCW=folio::enabled(cw,video.v_width,video.v_height,video.v_rowBytes,video.v_depth,video.v_rotate);
++            const uint32_t logicalW=folioCW?folio::panelH:(uint32_t)video.v_width;
++            const uint32_t logicalH=folioCW?folio::panelW:(uint32_t)video.v_height;
++            installBootDimensions(logicalW,logicalH);
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-            valid=width==video.v_width && height==video.v_height;
++            valid=width==logicalW && height==logicalH;
++            if(valid && folioCW)IOLog("FydetabDisplay: cw90 logical=%ux%u physical=%ux%u\n",
++                                       width,height,folio::panelW,folio::panelH);
+             if(valid) {
+                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
+-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
++                valid=native_legacy_gop_mapping_observed(this,bootMapping,(uint32_t)video.v_width,(uint32_t)video.v_height);
+ #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
+                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.

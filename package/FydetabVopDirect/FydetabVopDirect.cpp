@@ -318,6 +318,28 @@ extern "C" bool evb10_vop_direct_latched(void) {
 	return latched;
 }
 
+// Called by the serialized CW90 presenter after directSlot maps a whole
+// portrait frame. A latch timeout can leave the old and queued frames live.
+// F12 can also restore the last GUI slot while the console is on screen.
+extern "C" bool fydetab_vop_scanout_available(uint32_t iova) {
+	if (!vopDirectReady || !vopRegs || !vopWinMst || iova < kIovaSlotBase) return false;
+	const uint32_t slot = (iova - kIovaSlotBase) / kIovaSlotBytes;
+	constexpr uint32_t framePages = 1600u * 2560u * 4u / 4096u;
+	if (slot >= kIovaSlots || iova != kIovaSlotBase + slot * kIovaSlotBytes ||
+	    vopSlotCount[slot] < framePages || vopSlotCount[slot] > kIovaSlotBytes / 4096u) return false;
+
+	// Both MMUs must be paging, with neither a page fault nor a stall.
+	for (unsigned b = 0; b < 2; ++b)
+		if ((mmuRead(b, 0x04) & 7u) != 1u) return false;
+	const uint32_t active = vopRead(vopWinMst);
+	if (!active || (active & 3u)) return false;
+	// Match even an offset within the slot. Unsigned subtraction avoids
+	// wrapping the end address of the final 32 MiB slot at 4 GiB.
+	const auto overlaps = [iova](uint32_t address) { return address - iova < kIovaSlotBytes; };
+	return !overlaps(active) && !overlaps(vopShownIova) && !overlaps(vopFlipIova) &&
+	       !overlaps(vopSavedGuiIova) && vopRead(vopWinMst) == active;
+}
+
 // Sample the software console override only. Do not touch VOP registers here:
 // flips can be virtually retired while the boot console is selected.
 extern "C" bool fydetab_vop_console_requested(void) {
