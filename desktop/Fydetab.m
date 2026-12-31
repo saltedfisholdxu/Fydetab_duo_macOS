@@ -7,6 +7,7 @@
 #import <SystemConfiguration/SystemConfiguration.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #import <sys/sysctl.h>
@@ -14,6 +15,7 @@
 #import "DesktopPolicy.h"
 #import "WifiPanel.h"
 #import "LocalConsole.h"
+#import "BoardControls.h"
 
 static NSString *const BoardMenuAgentID = @"com.apple.MenuBarAgent";
 static NSString *const FallbackMenuAgentID = @"org.fydetabduo.menubar-fallback";
@@ -279,7 +281,8 @@ static NSString *summarizeLaunchctlPrint(NSString *label, int rc, NSString *outp
 }
 static int wallpaper(BOOL automatic, BOOL restore) {
     if (!pictureAllowed()) return Kept;
-    NSScreen *screen = NSScreen.screens.firstObject;
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    NSScreen *screen = screens.firstObject;
     NSURL *ours = imageURL();
     if (!screen || !ours) return Unavailable;
     NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
@@ -294,7 +297,16 @@ static int wallpaper(BOOL automatic, BOOL restore) {
     BOOL original = !old || system != nil || legacyBoard;
     FyBackdropAction action = fyde_backdrop(automatic, [defaults boolForKey:AlreadyTried], matches,
                                             original, restore, systemImage(previous) != nil);
-    if (action == FyKeep) {
+    // A matching URL may still have a portrait login snapshot from a prior
+    // boot. Ask WallpaperAgent once for the same system picture on the wide
+    // panel. NSWorkspace cannot confirm what loginwindow will display.
+    static NSString *const WidePicture = @"DefaultAerialFit2560x1600V1";
+    BOOL wide = !restore && screens.count == 1 && [ours.path isEqual:SystemStaticWallpaper] &&
+        NSWidth(screen.frame) * screen.backingScaleFactor == 2560 &&
+        NSHeight(screen.frame) * screen.backingScaleFactor == 1600;
+    BOOL refresh = wide && automatic && matches && [system isEqual:SystemStaticWallpaper] &&
+        [defaults boolForKey:AlreadyTried] && ![defaults boolForKey:WidePicture];
+    if (action == FyKeep && !refresh) {
         if (restore) return Unavailable;
         return matches ? Confirmed : original ? Kept : Personal;
     }
@@ -305,11 +317,22 @@ static int wallpaper(BOOL automatic, BOOL restore) {
     NSURL *target = action == FyRestore ? previous : ours;
     if (![target checkResourceIsReachableAndReturnError:nil]) return Unavailable;
     if (!pictureAllowed()) return Kept;
-    if (![workspace setDesktopImageURL:target forScreen:screen options:@{} error:nil]) return Unavailable;
+    if (refresh) {
+        NSURL *latest = [workspace desktopImageURLForScreen:screen];
+        if (![systemImage(latest) isEqual:SystemStaticWallpaper]) return Personal;
+        if (!pictureAllowed()) return Kept;
+    }
+    NSDictionary *options = wide ? @{NSWorkspaceDesktopImageScalingKey:@(NSImageScaleProportionallyUpOrDown),
+                                    NSWorkspaceDesktopImageAllowClippingKey:@NO} : @{};
+    if (![workspace setDesktopImageURL:target forScreen:screen options:options error:nil])
+        return refresh ? Kept : Unavailable;
     if (system.length && action == FyInstall) [defaults setObject:system forKey:Previous];
     NSURL *readback = [workspace desktopImageURLForScreen:screen];
     BOOL observed = readback.isFileURL &&
         [readback.URLByStandardizingPath.path isEqual:target.URLByStandardizingPath.path];
+    if (wide && observed && [systemImage(readback) isEqual:SystemStaticWallpaper])
+        [defaults setBool:YES forKey:WidePicture];
+    else if (refresh) return Personal; // Don't obscure a competing change with our local layer.
     // An accepted but unobserved automatic change may be retried next boot.
     // Never undo the user's explicit restore on a later login.
     if (observed || restore) [defaults setBool:YES forKey:AlreadyTried];
@@ -418,11 +441,17 @@ static void runChildOutput(NSString *path, NSArray<NSString *> *args, void (^don
     }
     NSFileHandle *reader = pipe.fileHandleForReading;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSData *data = [reader readDataToEndOfFile];
+        // Bound allocation while reading, including output from the unified
+        // log. A full buffer is a truncated result, never a partial success.
+        NSMutableData *data = [NSMutableData data];
+        while (data.length < 65536) {
+            NSData *chunk = [reader readDataOfLength:MIN(8192u, 65536u - data.length)];
+            if (!chunk.length) break;
+            [data appendData:chunk];
+        }
         [reader closeFile];
         NSString *text = @"";
         if (data.length) {
-            if (data.length > 65536) data = [data subdataWithRange:NSMakeRange(0, 65536)];
             text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
                    ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding]
                    ?: @"";
@@ -433,11 +462,15 @@ static void runChildOutput(NSString *path, NSArray<NSString *> *args, void (^don
             maybeFinish();
         });
     });
-    after(ChildTimeout, ^{
+    // Give the two fixed live widget samples ten seconds for the footer.
+    BOOL stream = [path isEqual:@"/usr/bin/log"] && [args.firstObject isEqual:@"stream"];
+    BOOL extended = stream && args.count > 2 && [args[1] isEqual:@"--timeout"] && [args[2] isEqual:@"65"];
+    after(stream ? (extended ? 75 : 35) : ChildTimeout, ^{
         if (delivered) return;
         delivered = YES;
         if (task.running) [task terminate];
-        done(-1, @"");
+        // Preserve existing launchctl/pluginkit error semantics.
+        done([path isEqual:@"/usr/bin/log"] ? -2 : -1, @"");
     });
 }
 
@@ -464,9 +497,10 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
 @implementation FydetabDesktop {
     NSPanel *_panel;
     NSMenu *_menu;
+    NSObject *_boardControls;
     NSStatusItem *_status;
     NSWindow *_desktop;
-    NSMenuItem *_menuInfo, *_imageInfo, *_calendarItem;
+    NSMenuItem *_menuInfo, *_imageInfo, *_calendarItem, *_weatherItem;
     EventHotKeyRef _keys[2];
     EventHandlerRef _handler;
     BOOL _repairing, _deferredMenu, _fallbackLoaded, _retryPending, _probingDiag, _nativeLoadTried;
@@ -475,7 +509,10 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
     BOOL _placed, _pictureStarted, _layerOverride, _refreshPending, _ending;
     NSTimeInterval _started;
     unsigned _attempts, _retryGen;
-    BOOL _openingTerminal;
+    BOOL _openingTerminal, _weatherRequested;
+    BOOL _observedLogin, _observedWeather;
+    NSRunningApplication *_weatherForActivation;
+    uint32_t _lastAspect, _aspectReports;
     uint16_t _bits;
     uint64_t _menuDiag;
     uint32_t _userJob, _lastMenuDetail;
@@ -963,12 +1000,13 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
     // Login can restore Terminal before this agent starts (#68). Only a new
     // process receives the arguments. Leave existing windows and jobs alone.
     cfg.createsNewApplicationInstance = !(_bits & FyTerminalOpened);
-    // 26C5035r ships Clear Dark with blur and alpha 0.95. #70 already
-    // received PTY output but showed only the backdrop. Ask Terminal for
-    // its built-in opaque blue profile through the argument domain.
-    cfg.arguments = @[@"-ApplePersistenceIgnoreState", @"YES",
-                      @"-Startup Window Settings", @"Ocean",
-                      @"-Default Window Settings", @"Ocean"];
+    // #75 received PTY data but never showed the expected blue surface.
+    // Select a profile launch (not a saved window group). Grass is opaque,
+    // uses Courier, and makes a successful profile selection visible.
+    // Limit AppKit backing-store changes to this Terminal process.
+    cfg.arguments = @[@"-ApplePersistenceIgnoreState", @"YES", @"-StartupAction", @"1",
+                      @"-Startup Window Settings", @"Grass", @"-Default Window Settings", @"Grass",
+                      @"-NSWindowAllowsDeepBackingStores", @"NO", @"-NSViewUseViewBackingStore", @"NO"];
     [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:TerminalApp] configuration:cfg
         completionHandler:^(NSRunningApplication *app, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -979,6 +1017,99 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
                 [self report];
             });
         }];
+}
+// 26C5035r Weather asks WidgetCenter to reload its own timelines on
+// willEnterForeground. Only the explicit menu action may bring it forward.
+- (void)checkWeather:(id)sender {
+    (void)sender;
+    if (_ending || !activeSession() || !NSScreen.screens.firstObject) return;
+    if (_weatherRequested) {
+        // After a cold launch, one additional explicit click can ask the
+        // same running app to enter foreground. Never relaunch, force focus
+        // or activate it from a timer. WidgetCenter can only reload our own
+        // extensions, so Weather itself must request its timeline refresh.
+        NSRunningApplication *app = _weatherForActivation;
+        if (!app || app.terminated || app.active || !app.finishedLaunching) return;
+        _weatherForActivation = nil;
+        [NSApplication.sharedApplication yieldActivationToApplication:app];
+        [app activateWithOptions:0];
+        return;
+    }
+    _weatherRequested = YES;
+    NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+    cfg.createsNewApplicationInstance = NO;
+    cfg.activates = YES;
+    // Sample only the returned instance, never enumerate unrelated apps.
+    // Sampling starts at the request so a lost callback cannot stall the probe.
+    __block NSRunningApplication *instance = nil;
+    __block BOOL complete = NO;
+    __block uint32_t flags = 0;
+    BOOL (^active)(void) = ^BOOL{
+        return !self->_ending && activeSession() && NSScreen.screens.firstObject != nil;
+    };
+    void (^observe)(void) = ^{
+        if (!instance) return;
+        flags |= 1u | (instance.finishedLaunching ? 2u : 0u) | (instance.active ? 4u : 0u) |
+            (instance.terminated ? 8u : 0u) | (instance.hidden ? 16u : 0u);
+    };
+    // Retrying a failed launch must not spawn another log stream.
+    if (!_observedWeather) {
+        _observedWeather = YES;
+        fyde_widget_log(active, FyLogWeather);
+    }
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@"/System/Applications/Weather.app"]
+        configuration:cfg completionHandler:^(NSRunningApplication *app, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (complete || !active()) return;
+                if (!app || error) {
+                    complete = YES;
+                    self->_weatherRequested = NO;
+                    alert(@"无法打开天气", @"稍后可从 Fydetab 菜单重试。");
+                    return;
+                }
+                instance = app;
+                observe();
+            });
+        }];
+    after(5, ^{
+        if (!complete && active()) observe();
+    });
+    after(20, ^{
+        if (complete) return;
+        complete = YES;
+        if (!active()) return;
+        observe();
+        // Zero denotes an unsampled Photos registry. Keep the original
+        // early snapshot and the 20s callback deadline for failed launches.
+        fyde_widget_directories(active, 0, FyLogWeather);
+        if (!instance || instance.terminated) {
+            if (!instance) {
+                flags |= 32u;
+                self->_weatherRequested = NO;
+            }
+            enqueueDesktopNumber(CFSTR("FydetabWeatherState"), flags);
+            return;
+        }
+        // On boot-82 Weather did not reach its render retries until +48s.
+        // The kernel accepts one Weather state and four directory snapshots
+        // per boot (login, Calendar and these two Weather observations).
+        // An earlier foreground observation is not proof that the first
+        // frames or data were available. Let a user return from the widget
+        // gallery once while this probe is alive, even after an early focus.
+        self->_weatherForActivation = instance;
+        for (int delay = 5; delay < 45; delay += 5) {
+            after(delay, ^{
+                if (active()) observe();
+            });
+        }
+        after(45, ^{
+            self->_weatherForActivation = nil;
+            if (!active()) return;
+            observe();
+            enqueueDesktopNumber(CFSTR("FydetabWeatherState"), flags);
+            fyde_widget_directories(active, 0, FyLogWeather);
+        });
+    });
 }
 - (void)console:(id)sender {
     (void)sender;
@@ -1004,6 +1135,10 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
     [self report];
     if (!_panel.isVisible) [self placePanel];
     if (!_panel.isVisible) return;
+    BOOL canActivate = _weatherForActivation && !_weatherForActivation.terminated &&
+                       _weatherForActivation.finishedLaunching && !_weatherForActivation.active;
+    _weatherItem.enabled = !_weatherRequested || canActivate;
+    _weatherItem.title = _weatherItem.enabled ? @"打开天气并复查小组件" : @"本次登录已请求天气复查";
     _calendarItem.enabled = !FyWidgetBusy && !FyWidgetManualUsed;
     _calendarItem.title = FyWidgetBusy ? @"正在检查小组件注册…" :
         (FyWidgetManualUsed ? @"本次登录已检查日历" : @"检查并补齐日历注册");
@@ -1038,12 +1173,18 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
     _menu.autoenablesItems = NO;
     _menuInfo = [self item:@"正在检查菜单栏…" action:NULL];
     [self item:@"恢复系统菜单栏" action:@selector(repairAgain:)];
+    _weatherItem = [self item:@"打开天气并复查小组件" action:@selector(checkWeather:)];
     _calendarItem = [self item:@"检查并补齐日历注册" action:@selector(refreshCalendar:)];
     [_menu addItem:NSMenuItem.separatorItem];
     [self item:@"打开访达" action:@selector(finder:)];
     [self item:@"系统设置…" action:@selector(settings:)];
     [self item:@"Wi-Fi 网络…" action:@selector(wifi:)];
     [self item:@"蓝牙…" action:@selector(bluetooth:)];
+    __weak FydetabDesktop *weakDesktop = self;
+    _boardControls = [[FydetabBoardControls alloc] initWithMenu:_menu active:^BOOL{
+        FydetabDesktop *desktop = weakDesktop;
+        return desktop && !desktop->_ending && activeSession() && NSScreen.screens.firstObject != nil;
+    }];
     [_menu addItem:NSMenuItem.separatorItem];
     [self item:@"终端" action:@selector(terminal:)];
     [self item:@"本地命令窗口" action:@selector(console:)];
@@ -1084,7 +1225,23 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
 // initially headless session leaves work pending until the display is usable.
 - (BOOL)resumeDesktop {
     if (_ending) return YES;
-    if (!activeSession() || !NSScreen.screens.firstObject) return NO;
+    if (!activeSession()) return NO;
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (!screens.count) return NO;
+    // Only the logical desktop aspect leaves Aqua. A menu bar or Dock
+    // changes visibleFrame without changing the display orientation.
+    if (screens.count == 1 && _aspectReports < 8) {
+        NSSize size = screens.firstObject.frame.size;
+        if (isfinite(size.width) && isfinite(size.height) && size.width > 0 && size.height > 0 &&
+            size.width != size.height) {
+            uint32_t aspect = size.width < size.height ? 1u : 2u;
+            if (aspect != _lastAspect) {
+                _lastAspect = aspect;
+                ++_aspectReports;
+                enqueueDesktopNumber(CFSTR("FydetabScreenAspect"), aspect);
+            }
+        }
+    }
     NSTimeInterval age = NSProcessInfo.processInfo.systemUptime - _started;
     if (!_placed) [self placePanel];
     if (age >= 18) _statusReady = YES;
@@ -1094,6 +1251,12 @@ static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *contex
     else if ((!_attempts || _retryPending) && !agentPresent()) [self repair];
     if (age >= 8 && !_pictureStarted) [self paint:@"--first-picture"];
     [self report];
+    if (!_observedLogin) {
+        _observedLogin = YES;
+        fyde_widget_log(^BOOL{
+            return !self->_ending && activeSession() && NSScreen.screens.firstObject != nil;
+        }, FyLogAuto);
+    }
     return YES;
 }
 - (void)desktopChanged:(NSNotification *)note {

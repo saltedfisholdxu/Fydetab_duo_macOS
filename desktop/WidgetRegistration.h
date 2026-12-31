@@ -7,6 +7,7 @@
 #include <errno.h>
 
 typedef BOOL (^FyWidgetActive)(void);
+#import "WidgetLog.h"
 enum {
     FyWidgetValid = 1, FyWidgetCommandError, FyWidgetEmpty,
     FyWidgetTooLong, FyWidgetMalformed, FyWidgetUnconfirmed
@@ -28,12 +29,12 @@ static NSString *const FyPhotosWidget = @"com.apple.Photos.PhotosReliveWidget";
 // Probe fixed directory metadata only, without opening, enumerating or
 // creating any container. Reject symlinks anywhere, including parents.
 // 0 unknown (denied, unsupported, unexpected type, ...), 1..4 first
-// missing directory, 5 Timelines exists. Directory presence alone says
+// missing directory, 5 timelines exists. Directory presence alone says
 // nothing about an archive's contents or what the desktop displayed.
 static unsigned fyde_widget_stage(NSString *containers, NSString *identifier) {
     NSString *path = [containers stringByAppendingPathComponent:identifier];
     unsigned stage = 1;
-    for (NSString *part in @[@"Data", @"SystemData", @"com.apple.chrono", @"Timelines"]) {
+    for (NSString *part in @[@"Data", @"SystemData", @"com.apple.chrono", @"timelines"]) {
         path = [path stringByAppendingPathComponent:part];
         const char *raw = path.fileSystemRepresentation;
         if (!raw) return 0;
@@ -47,11 +48,11 @@ static unsigned fyde_widget_stage(NSString *containers, NSString *identifier) {
 
 // Four 3-bit directory stages, 2 bits for Photos in the final pluginkit
 // query (unknown, absent, protected, present), and one manual-action flag.
-static void fyde_widget_directories(FyWidgetActive active, unsigned photos, BOOL manual) {
+static void fyde_widget_directories(FyWidgetActive active, unsigned photos, enum FyWidgetLogSource source) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *home = NSHomeDirectory();
         NSString *containers = [home stringByAppendingPathComponent:@"Library/Containers"];
-        uint32_t state = (photos << 12) | (manual ? (1u << 14) : 0);
+        uint32_t state = (photos << 12) | (source != FyLogAuto ? (1u << 14) : 0);
         if (home.isAbsolutePath && home.length > 1) {
             state |= fyde_widget_stage(containers, FyWidgetApps[0].identifier);
             state |= fyde_widget_stage(containers, FyPhotosWidget) << 3;
@@ -59,7 +60,10 @@ static void fyde_widget_directories(FyWidgetActive active, unsigned photos, BOOL
             state |= fyde_widget_stage(containers, FyWidgetApps[2].identifier) << 9;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (active()) enqueueDesktopNumber(CFSTR("FydetabWidgetState"), state);
+            if (!active()) return;
+            enqueueDesktopNumber(CFSTR("FydetabWidgetState"), state);
+            // Live samples start before the request, never after the directory check.
+            if (source == FyLogCalendar) fyde_widget_log(active, source);
         });
     });
 }
@@ -116,7 +120,7 @@ static BOOL fyde_widget_continue(FyWidgetActive active) {
 }
 static void fyde_widget_finish(FyWidgetActive active, BOOL manual, uint32_t trace, unsigned photos) {
     enqueueDesktopNumber(CFSTR("FydetabWidgetTrace"), trace);
-    fyde_widget_directories(active, photos, manual);
+    fyde_widget_directories(active, photos, manual ? FyLogCalendar : FyLogAuto);
     FyWidgetBusy = NO;
 }
 static void fyde_widget_query(FyWidgetActive active, void (^done)(unsigned, uint32_t, unsigned)) {

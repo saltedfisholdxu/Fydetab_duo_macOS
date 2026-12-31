@@ -90,10 +90,16 @@ HARNESS = r"""
 // Run the real key handlers on an offline responder without a WindowServer.
 @interface OfflineView : NSObject
 @property (nonatomic, weak) id firstResponder;
+@property (nonatomic, strong) NSMenu *testMenu;
+@property (nonatomic, getter=isKeyWindow) BOOL keyWindow;
 - (OfflineView *)window;
 @end
 @implementation OfflineView
 - (OfflineView *)window { return self; }
+- (void)flagsChanged:(NSEvent *)event { (void)event; }
+- (BOOL)resignFirstResponder { self.firstResponder = nil; return YES; }
+- (BOOL)makeFirstResponder:(id)view { self.firstResponder = view; return YES; }
+- (NSMenu *)menuForEvent:(NSEvent *)event { (void)event; return self.testMenu; }
 - (BOOL)performKeyEquivalent:(NSEvent *)event { (void)event; return NO; }
 @end
 /* TEXT_RESPONDER */
@@ -101,6 +107,112 @@ static NSEvent *key(NSEventModifierFlags flags, unsigned short code, NSString *t
     return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
         modifierFlags:flags timestamp:1 windowNumber:0 context:nil characters:text
         charactersIgnoringModifiers:plain isARepeat:NO keyCode:code];
+}
+
+static NSEvent *flagsChanged(NSEventModifierFlags flags, unsigned short code) {
+    return [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+        modifierFlags:flags timestamp:1 windowNumber:0 context:nil characters:@""
+        charactersIgnoringModifiers:@"" isARepeat:NO keyCode:code];
+}
+
+static void checkModifierEdges(void) {
+    FydetabConsoleText *view = [FydetabConsoleText new];
+    view.firstResponder = view;
+    view.keyWindow = YES;
+    NSMutableData *sent = [NSMutableData data];
+    view.writeBytes = ^(const void *bytes, size_t length) { [sent appendBytes:bytes length:length]; };
+    NSEvent *letter = key(0, kVK_ANSI_C, @"c", @"c");
+    NSEvent *down = flagsChanged(NX_DEVICELCTLKEYMASK, kVK_Control);
+    NSEvent *up = flagsChanged(0, kVK_Control);
+    [view flagsChanged:down];
+    [view keyDown:letter];
+    assert(sent.length == 1 && *(const uint8_t *)sent.bytes == 3);
+    [view flagsChanged:up];
+    [view keyDown:letter];
+    [view flagsChanged:flagsChanged(NX_DEVICERCTLKEYMASK, kVK_RightControl)];
+    assert([view performKeyEquivalent:letter]);
+    [view flagsChanged:flagsChanged(0, kVK_RightControl)];
+    [view flagsChanged:down];
+    [view flagsChanged:up];
+    [view keyDown:letter];
+    [view flagsChanged:down];
+    assert([view resignFirstResponder]);
+    view.firstResponder = view;
+    [view keyDown:letter];
+    [view flagsChanged:down];
+    view.keyWindow = NO;
+    [view keyDown:letter];
+    [view flagsChanged:down];
+    view.keyWindow = YES;
+    [view keyDown:letter];
+    [view flagsChanged:down];
+    [view keyDown:key(0, kVK_ANSI_D, @"d", @"d")];
+    [view keyDown:letter];
+    // A translated layout is authoritative even if the physical switch is C.
+    [view flagsChanged:down];
+    [view keyDown:key(0, kVK_ANSI_C, @"j", @"j")];
+    [view flagsChanged:up];
+    for (NSNumber *mask in @[@(NX_DEVICELCMDKEYMASK), @(NX_DEVICERCMDKEYMASK),
+                             @(NSEventModifierFlagCommand), @(NSEventModifierFlagCommand|NSEventModifierFlagControl)]) {
+        [view flagsChanged:down];
+        NSEvent *copy = key(mask.unsignedIntegerValue, kVK_ANSI_C, @"c", @"c");
+        assert(![view performKeyEquivalent:copy]);
+        [view keyDown:copy];
+        [view flagsChanged:up];
+    }
+    const char expected[] = "\003c\003ccccdcj";
+    assert(sent.length == sizeof expected-1 && !memcmp(sent.bytes, expected, sent.length));
+    puts("PASS focused Ctrl edges, missing key flags, release, responder/window changes, layout, plain C and both Command keys");
+}
+
+static void checkLocalMenu(void) {
+    FydetabConsoleText *view = [FydetabConsoleText new];
+    view.firstResponder = view;
+    view.keyWindow = YES;
+    NSMutableData *sent = [NSMutableData data];
+    view.writeBytes = ^(const void *bytes, size_t length) { [sent appendBytes:bytes length:length]; };
+    NSEvent *letter = key(0, kVK_ANSI_C, @"c", @"c");
+    NSEvent *down = flagsChanged(NSEventModifierFlagControl, kVK_Control);
+    // Both normal and missing flags must result in exactly one ETX.
+    [view flagsChanged:down];
+    assert([view performKeyEquivalent:key(NX_DEVICELCTLKEYMASK, kVK_ANSI_C, @"\003", @"c")]);
+    [view keyDown:letter];
+    [view flagsChanged:down];
+    [view keyDown:letter];
+    [view keyDown:letter];
+    [view flagsChanged:down];
+    [view clearControl]; // windowDidResignKey, even if the text view stays first responder
+    [view keyDown:letter];
+    view.firstResponder = nil;
+    [view flagsChanged:down];
+    view.firstResponder = view;
+    [view keyDown:letter];
+    [view flagsChanged:down];
+    [view keyDown:key(NSEventModifierFlagOption, kVK_ANSI_C, @"ç", @"c")];
+    const char expected[] = "\003c\003cccç";
+    assert(sent.length == sizeof expected-1 && !memcmp(sent.bytes, expected, sent.length));
+    [sent setLength:0];
+    NSMenu *empty = [view menuForEvent:letter];
+    assert(empty.numberOfItems == 1);
+    view.testMenu = [[NSMenu alloc] initWithTitle:@""];
+    [view.testMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    for (int i=0; i<3; ++i) {
+        NSMenu *combined = [view menuForEvent:letter];
+        assert(combined != view.testMenu && combined.numberOfItems == 3 && view.testMenu.numberOfItems == 1);
+        NSMenuItem *item = [combined itemAtIndex:0];
+        assert([item.title isEqualToString:@"中断当前命令"] && item.target == view);
+        assert(item.action == @selector(interrupt:) && !item.keyEquivalent.length);
+        assert([combined itemAtIndex:1].isSeparatorItem && [combined itemAtIndex:2].action == @selector(copy:));
+        assert([[combined itemAtIndex:2].keyEquivalent isEqualToString:@"c"]);
+    }
+    [view flagsChanged:down];
+    view.firstResponder = nil;
+    [view interrupt:nil];
+    assert(view.firstResponder == view);
+    [view keyDown:letter];
+    assert(sent.length == 2 && !memcmp(sent.bytes, "\003c", 2));
+    assert(!NSApp);
+    puts("PASS no sticky Control, Option+C, preserved Copy menu, local button focus and exactly one interrupt");
 }
 
 static void checkKeys(void) {
@@ -128,6 +240,25 @@ static void checkKeys(void) {
     [view keyDown:key(0, kVK_RightArrow, @"\uf703", @"\uf703")];
     const char expected[] = "\003\003\003\003\003\004Cc\033[C";
     assert(sent.length == sizeof expected-1 && !memcmp(sent.bytes, expected, sent.length));
+    [sent setLength:0];
+    view.keyWindow = YES;
+    NSEvent *stop = key(NSEventModifierFlagCommand, kVK_ANSI_Period, @".", @".");
+    assert([view performKeyEquivalent:stop]);
+    [view keyDown:key(NX_DEVICELCMDKEYMASK, kVK_ANSI_Period, @".", @".")];
+    [view keyDown:key(0, kVK_ANSI_Period, @".", @".")];
+    for (NSNumber *extra in @[@(NSEventModifierFlagOption), @(NSEventModifierFlagShift),
+                              @(NSEventModifierFlagControl), @(NX_DEVICERCTLKEYMASK)]) {
+        NSEvent *other = key(NSEventModifierFlagCommand|extra.unsignedIntegerValue, kVK_ANSI_Period, @".", @".");
+        assert(![view performKeyEquivalent:other]);
+        [view keyDown:other];
+    }
+    assert(![view performKeyEquivalent:key(NSEventModifierFlagCommand, kVK_ANSI_Period, @"v", @"v")]);
+    view.keyWindow = NO;
+    assert(![view performKeyEquivalent:stop]);
+    view.keyWindow = YES;
+    view.firstResponder = nil;
+    assert(![view performKeyEquivalent:stop]);
+    assert(sent.length == 3 && !memcmp(sent.bytes, "\003\003.", 3));
     puts("PASS focused Ctrl+C shortcut, empty/translated input, left/right Ctrl, Cmd+C passthrough, plain C/c and arrow");
 }
 static unsigned seen;
@@ -152,6 +283,8 @@ int main(int argc, char **argv) {
     assert(argc == 3);
     @autoreleasepool {
         checkKeys();
+        checkModifierEdges();
+        checkLocalMenu();
         // CoreGraphics may decline to supply a bitmap. Don't claim an 8-bit
         // result just because the backing layer asked for one.
         assert(ConsoleDepthStage(0) == FyConsoleDepthUnknown);
@@ -223,7 +356,7 @@ int main(int argc, char **argv) {
         assert([ConsoleString(b) isEqualToString:@"tail"]);
         ConsoleStop(&late);
         close(fd[1]);
-        for (int round = 0; round < 3; ++round) {
+        for (int round = 0; round < 6; ++round) {
             memset(b, 0, sizeof(*b));
             LocalPTY pty = {-1, -1};
             assert(ConsoleStart(&pty, argv[2], "fixture", argv[1]));
@@ -237,7 +370,7 @@ int main(int argc, char **argv) {
                 assert(![ConsoleString(b) containsString:@"xyz"]);
                 assert(ConsoleWrite(&pty, "\003", 1));
                 expect(&pty, b, @"INT");
-            } else if (round == 2) {
+            } else if (round >= 2) {
                 assert(ConsoleWrite(&pty, "J\n", 2));
                 expect(&pty, b, @"RUNNING");
                 FydetabConsoleText *view = [FydetabConsoleText new];
@@ -245,14 +378,28 @@ int main(int argc, char **argv) {
                 view.writeBytes = ^(const void *bytes, size_t length) {
                     assert(ConsoleWrite(&pty, bytes, length));
                 };
-                assert([view performKeyEquivalent:key(NSEventModifierFlagControl, kVK_ANSI_C, @"C", @"")]);
+                view.keyWindow = YES;
+                if (round == 2) {
+                    assert([view performKeyEquivalent:key(NSEventModifierFlagControl, kVK_ANSI_C, @"C", @"")]);
+                } else if (round == 3) {
+                    [view flagsChanged:flagsChanged(NX_DEVICERCTLKEYMASK, kVK_RightControl)];
+                    [view keyDown:key(0, kVK_ANSI_C, @"c", @"c")];
+                    [view flagsChanged:flagsChanged(0, kVK_RightControl)];
+                } else if (round == 5) {
+                    assert([view performKeyEquivalent:key(NSEventModifierFlagCommand,kVK_ANSI_Period,@".",@".")]);
+                } else {
+                    NSMenuItem *item = [[view menuForEvent:key(0,kVK_ANSI_C,@"c",@"c")] itemAtIndex:0];
+                    assert(item.action == @selector(interrupt:) && item.target == view);
+                    [view interrupt:item];
+                }
                 expect(&pty, b, @"RESUME");
                 assert(![ConsoleString(b) containsString:@"INT"]);
                 [view keyDown:key(NSEventModifierFlagShift, kVK_ANSI_C, @"C", @"C")];
                 [view keyDown:key(0, kVK_ANSI_C, @"c", @"c")];
                 [view keyDown:key(0, kVK_Return, @"\r", @"\r")];
                 expect(&pty, b, @"NEXT");
-                puts("PASS real PTY Ctrl+C terminates foreground job with SIGINT, shell survives and receives next line");
+                printf("PASS real PTY %s terminates foreground job with SIGINT, shell survives and receives next line\n",
+                       round == 2 ? "Ctrl+C" : round == 3 ? "split Control edge" : round == 5 ? "Command-period" : "menu/button action");
             } else {
                 assert(ConsoleWrite(&pty, "Q\n", 2));
                 ConsolePollState poll = {};
@@ -383,6 +530,11 @@ def main():
         subprocess.run(["clang", *FLAGS, "-bundle", src, d / "note.c", *LINK, "-o", d / "console.bundle"], check=True)
         (d / "fake.c").write_text(FAKE)
         source = src.read_text()
+        assert 'target:_view action:@selector(interrupt:)' in source
+        for selector in ("windowDidResignKey:", "teardown {"):
+            assert "[_view clearControl]" in source.split("- (void)" + selector)[1].split("}")[0]
+        for forbidden in ("addGlobalMonitorForEvents", "addLocalMonitorForEvents", "CGEventTapCreate"):
+            assert forbidden not in source
         responder = source[source.index("@interface FydetabConsoleText"):source.index("- (void)drawRect:")]
         responder += source[source.index("- (BOOL)acceptsFirstResponder"):source.index("@interface FydetabConsoleController")]
         assert responder.count(" : NSTextView") == 1

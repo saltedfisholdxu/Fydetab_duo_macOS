@@ -181,11 +181,13 @@ def validate(files):
         raise ValueError("wrong static image format")
     for name, markers in ((MAC, (b"FydetabDesktopStatus", b"FydetabMenuDiag", b"FydetabMenuTrace",
                                  b"FydetabConsoleStage", b"FydetabWidgetTrace", b"FydetabWidgetState",
-                                 b"com.apple.widgetkit-extension",
-                                 b"-Startup Window Settings", b"-Default Window Settings", b"Ocean",
+                                 b"com.apple.widgetkit-extension", b"FydetabWidgetLog", b"FydetabWeatherState", b"timelines",
+                                 b"-StartupAction", b"-NSWindowAllowsDeepBackingStores", b"-NSViewUseViewBackingStore",
+                                 b"-Startup Window Settings", b"-Default Window Settings", b"Grass",
                                  b"fydetab-usb=5", b"fyde-ui=1",
                                  b"--first-picture", b"com.apple.MenuBarAgent", b"kickstart",
                                  b"org.fydetabduo.menubar-fallback.plist", b"DefaultAerial.jpg",
+                                 b"FydetabBattery", b"FydetabBrightness", b"InstantAmperage", b"AudioQueueStart",
                                  b"/dev/cu.BLTH", b"FydetabEthernetController")),
                           (WIFI, (b"FydetabEthernetController", b"FydetabWifiScanList", b"join-open", b"disconnect"))):
         value = files[name][1]
@@ -221,8 +223,9 @@ def build(device: Path, work: Path, sdk, sign, pagesize=4096):
     subprocess.run([host, (root / IMAGE).resolve()], check=True)
     target = [*cc, "-target", "arm64-apple-macos15.0", "-I", wifi, "-Wl,-fixup_chains"]
     subprocess.run([*target, "-fobjc-arc", "-Wno-deprecated-declarations", src / "Fydetab.m",
-                    src / "LocalConsole.m", wifi / "WifiPanel.m", "-o", root / MAC,
-                    "-lutil", *frameworks([*FRAMEWORKS, "AppKit", "Carbon", "CoreGraphics", "QuartzCore"])], check=True)
+                    src / "LocalConsole.m", src / "BoardControls.m", wifi / "WifiPanel.m", "-o", root / MAC,
+                    "-lutil", *frameworks([*FRAMEWORKS, "AppKit", "Carbon", "CoreGraphics", "QuartzCore",
+                                          "CoreAudio", "AudioToolbox"])], check=True)
     subprocess.run([*target, wifi / "fydetab-wifi.c", "-o", root / WIFI, *frameworks(FRAMEWORKS)], check=True)
     hashes = {"Fydetab": sign(root / APP, ID, pagesize),
               "fydetab-wifi": sign(root / WIFI, "org.fydetabduo.wifi", pagesize)}

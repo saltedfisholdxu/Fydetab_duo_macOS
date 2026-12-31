@@ -105,7 +105,7 @@ def check_status(program, wd):
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <assert.h>
-static unsigned matched, released, sent, logged, diagSent, traces, stages, widgets, widgetStates;
+static unsigned matched, released, sent, logged, diagSent, traces, stages, widgets, widgetStates, widgetLogs;
 static uint16_t records[16];
 static uint64_t diagRecords[4];
 static io_service_t mockService(mach_port_t where, const char *name) {
@@ -123,6 +123,12 @@ static kern_return_t mockSet(io_service_t port, CFStringRef key, CFTypeRef n) {
         int32_t stage = -1;
         assert(CFNumberGetValue(n, kCFNumberSInt32Type, &stage) && stage == 9);
         ++stages;
+        return kIOReturnSuccess;
+    }
+    if (CFEqual(key, CFSTR("FydetabWidgetLog"))) {
+        int32_t word;
+        assert(CFNumberGetValue(n, kCFNumberSInt32Type, &word) && word == 0xa020);
+        ++widgetLogs;
         return kIOReturnSuccess;
     }
     if (CFEqual(key, CFSTR("FydetabWidgetState"))) {
@@ -179,6 +185,7 @@ int main(void) {
         enqueueDesktopNumber(CFSTR("FydetabWidgetTrace"), 0x40007);
         // Manual probe, Photos registered, all four fixed paths reached stage 5.
         enqueueDesktopNumber(CFSTR("FydetabWidgetState"), 0x7b6d);
+        enqueueDesktopNumber(CFSTR("FydetabWidgetLog"), 0xa020);
         FydetabConsoleNote(9);
         FydetabConsoleNote(15);
         dispatch_sync(statusQueue(), ^{});
@@ -186,7 +193,7 @@ int main(void) {
                 matched,released,sent,logged,diagSent,records[logged-1]);
         const uint16_t expected[]={7,31,7,16391,49159,65535};
         if (logged!=6 || diagSent!=2 || diagRecords[0]!=0x004e0000ff000371ULL || diagRecords[1]!=0x0000000000000371ULL ||
-            matched!=14 || released!=13 || widgets!=1 || widgetStates!=1 || stages!=1 || traces!=1 || sent!=7 || memcmp(records,expected,sizeof expected)) return 1;
+            matched!=15 || released!=14 || widgetLogs!=1 || widgets!=1 || widgetStates!=1 || stages!=1 || traces!=1 || sent!=7 || memcmp(records,expected,sizeof expected)) return 1;
         puts("PASS serial desktop state + 56-bit menu-diag, retry on lookup and delivery failure, preserve changes after 128 reports");
     }
     return 0;
@@ -228,8 +235,10 @@ def main():
         src.write_text(TEST)
         subprocess.run(["clang","-Wall","-Wextra","-Werror","-Wno-deprecated-declarations",
                         "-O1","-fobjc-arc","-fsanitize=address,undefined","-fno-sanitize-recover=all",
-                        "-I",ROOT/"desktop","-I",wifi,src,ROOT/"desktop/LocalConsole.m",wifi/"WifiPanel.m",
-                        "-lutil",*frameworks([*FRAMEWORKS,"AppKit","CoreGraphics","Carbon","QuartzCore"]),
+                        "-I",ROOT/"desktop","-I",wifi,src,ROOT/"desktop/LocalConsole.m",
+                        ROOT/"desktop/BoardControls.m",wifi/"WifiPanel.m",
+                        "-lutil",*frameworks([*FRAMEWORKS,"AppKit","CoreGraphics","Carbon","QuartzCore",
+                                               "CoreAudio","AudioToolbox"]),
                         "-o",wd/"test"],check=True)
         subprocess.run([wd/"test"],check=True)
         sdk = subprocess.check_output(["xcrun","--show-sdk-path"],text=True).strip()
@@ -272,7 +281,8 @@ def main():
         reject(files,BT_SKIP_AUTO,blob=b"wrong")
         reject(files,BT_SKIP_BOOT,blob=b"wrong")
         reject(files,IMAGE,blob=b"\xff\xd8junk\xff\xd9")
-        for marker in (b"FydetabWidgetState", b"FydetabWidgetTrace"):
+        for marker in (b"FydetabWidgetState", b"FydetabWidgetTrace", b"FydetabWidgetLog", b"FydetabWeatherState", b"timelines",
+                       b"-NSWindowAllowsDeepBackingStores", b"-NSViewUseViewBackingStore", b"-StartupAction", b"Grass"):
             reject(files,MAC,blob=files[MAC][1].replace(marker,b"X" * len(marker)))
         reject(files,MAC,blob=files[WIFI][1])
         reject(files,WIFI,blob=files[MAC][1])
@@ -280,7 +290,7 @@ def main():
             subprocess.run(["codesign","--verify","--strict",wd/"desktop"/k],check=True)
         dims=subprocess.check_output(["sips","-g","pixelWidth","-g","pixelHeight",wd/"desktop"/IMAGE],text=True)
         assert "pixelHeight: 2560" in dims and "pixelWidth: 1600" in dims
-        print("PASS two 4K-signed board programs, JPEG 1600x2560, Aqua-only launch policy, 37 malformed payloads rejected")
+        print("PASS two 4K-signed board programs, JPEG 1600x2560, Aqua-only launch policy, 44 malformed payloads rejected")
 
 
 if __name__ == "__main__":

@@ -45,7 +45,40 @@ static NSDictionary *helperContext;
 - (NSDictionary *)environment { return helperContext ?: @{@"PARENT_SAMPLE":@"unchanged"}; }
 - (NSTimeInterval)systemUptime { return tick + (resourceTime > 0 ? resourceTime : 0); }
 @end
-static int launchFlags, statusItems, toolMenus, powerRequests, terminals;
+static int launchFlags, statusItems, toolMenus, powerRequests, terminals, weatherOpens, weatherProbes;
+static BOOL weatherFail, weatherHang, weatherCold;
+static unsigned weatherActivations, weatherYields;
+static unsigned weatherState, weatherSamples, aspectReports;
+static uint32_t aspectValue;
+static BOOL secondScreen;
+static NSSize frameSize;
+static void __attribute__((unused)) enqueueDesktopNumber(CFStringRef key, uint32_t state) {
+    if (CFEqual(key, CFSTR("FydetabScreenAspect"))) {
+        assert((state == 1 || state == 2) && state != aspectValue);
+        ++aspectReports;
+        aspectValue = state;
+        return;
+    }
+    assert(CFEqual(key, CFSTR("FydetabWeatherState")) && state < 64);
+    ++weatherSamples;
+    weatherState = state;
+}
+enum FyWidgetLogSource { FyLogAuto = 0, FyLogWeather = 1, FyLogCalendar = 2 };
+static unsigned autoStreams, weatherStreams;
+static void fyde_widget_log(BOOL (^active)(void), enum FyWidgetLogSource source) {
+    assert(active());
+    if (source == FyLogWeather) {
+        assert(!weatherOpens);
+        ++weatherStreams;
+    } else {
+        assert(source == FyLogAuto);
+        ++autoStreams;
+    }
+}
+static void fyde_widget_directories(BOOL (^active)(void), unsigned photos, enum FyWidgetLogSource source) {
+    assert(active() && !photos && source == FyLogWeather);
+    ++weatherProbes;
+}
 static BOOL noQuartz, loggedOut, offConsole, incompleteQuartz;
 static NSNotificationCenter *workspaceEvents;
 #define NSWorkspaceSessionDidBecomeActiveNotification @"mock-active"
@@ -126,10 +159,12 @@ static int mockRequest(void *event, void *reply, unsigned mode, long timeout) {
     return 0;
 }
 @interface MockApp : NSObject
-+ (void)sharedApplication;
++ (instancetype)sharedApplication;
+- (void)yieldActivationToApplication:(id)app;
 @end
 @implementation MockApp
-+ (void)sharedApplication {++appLoads;}
++ (instancetype)sharedApplication {++appLoads;return [MockApp new];}
+- (void)yieldActivationToApplication:(id)app {assert(app); ++weatherYields;}
 @end
 #define NSApplication MockApp
 
@@ -193,24 +228,38 @@ static MockURL *current, *lastSet;
 - (void)setObject:(id)obj forKey:(NSString *)key{preferences[key]=obj;}
 - (void)setBool:(BOOL)value forKey:(NSString *)key{preferences[key]=@(value);}
 @end
+static NSString *const NSWorkspaceDesktopImageScalingKey = @"scale";
+static NSString *const NSWorkspaceDesktopImageAllowClippingKey = @"clip";
+static CGFloat screenScale = 1;
 @interface NSScreen:NSObject
+@property(readonly) CGFloat backingScaleFactor;
 @property NSRect frame,visibleFrame;
 + (NSArray<NSScreen *> *)screens;
 @end
 @implementation NSScreen
+- (CGFloat)backingScaleFactor { return screenScale; }
 + (NSArray<NSScreen *> *)screens {
     if(noScreen) return @[];
     NSScreen *screen=[NSScreen new];
-    screen.frame=NSMakeRect(0,0,100,100);
+    screen.frame=NSMakeRect(0,0,frameSize.width,frameSize.height);
     screen.visibleFrame=NSMakeRect(0,0,100,noFrame?100:80);
-    return @[screen];
+    return secondScreen ? @[screen, [NSScreen new]] : @[screen];
 }
 @end
 @interface NSRunningApplication:NSObject
-@property BOOL terminated;
+@property BOOL terminated, finishedLaunching, active, hidden;
+- (BOOL)activateWithOptions:(NSUInteger)options;
 + (NSArray<NSRunningApplication *> *)runningApplicationsWithBundleIdentifier:(NSString *)bundle;
 @end
+static NSRunningApplication *weatherInstance;
 @implementation NSRunningApplication
+- (BOOL)activateWithOptions:(NSUInteger)options {
+    assert(!options && !self.terminated && self.finishedLaunching && !self.active);
+    assert(self == weatherInstance);
+    ++weatherActivations;
+    self.active=YES;
+    return YES;
+}
 + (NSArray<NSRunningApplication *> *)runningApplicationsWithBundleIdentifier:(NSString *)bundle {
     assert([bundle isEqual:@"com.apple.MenuBarAgent"]);
     NSMutableArray *ret=[NSMutableArray array];
@@ -259,9 +308,22 @@ static MockURL *current, *lastSet;
 }
 - (void)openApplicationAtURL:(MockURL *)url configuration:(NSWorkspaceOpenConfiguration *)cfg
            completionHandler:(void (^)(NSRunningApplication *,NSError *))done {
+    if([url.path isEqual:@"/System/Applications/Weather.app"]) {
+        assert(!cfg.createsNewApplicationInstance && cfg.activates && !cfg.arguments.count);
+        ++weatherOpens;
+        if (weatherHang) return;
+        NSRunningApplication *app = [NSRunningApplication new];
+        weatherInstance = app;
+        app.finishedLaunching = YES;
+        app.active = !weatherCold;
+        done(weatherFail ? nil : app, nil);
+        if (!weatherCold) after(8, ^{ app.active = NO; app.terminated = YES; });
+        return;
+    }
     if([url.path isEqual:@"/System/Applications/Utilities/Terminal.app"]) {
         assert(([cfg.arguments isEqual:@[@"-ApplePersistenceIgnoreState",@"YES",
-                 @"-Startup Window Settings",@"Ocean",@"-Default Window Settings",@"Ocean"]]));
+                 @"-StartupAction",@"1",@"-Startup Window Settings",@"Grass",@"-Default Window Settings",@"Grass",
+                 @"-NSWindowAllowsDeepBackingStores",@"NO",@"-NSViewUseViewBackingStore",@"NO"]]));
         assert(cfg.createsNewApplicationInstance == (terminals == 0));
         ++terminals; done([NSRunningApplication new],nil); return;
     }
@@ -388,12 +450,19 @@ typedef const EventHotKeyID *EventRef;
 @interface MockFileHandle:NSObject
 @property(strong) NSData *mockData;
 + (id)fileHandleWithNullDevice;
-- (NSData *)readDataToEndOfFile;
+- (NSData *)readDataOfLength:(NSUInteger)count;
 - (void)closeFile;
 @end
 @implementation MockFileHandle
 + (id)fileHandleWithNullDevice{return [self new];}
-- (NSData *)readDataToEndOfFile{return self.mockData ?: [NSData data];}
+- (NSData *)readDataOfLength:(NSUInteger)count {
+    assert(count && count <= 8192);
+    NSUInteger n = MIN(self.mockData.length, MIN(17u, count));
+    if (!n) return [NSData data];
+    NSData *chunk = [self.mockData subdataWithRange:NSMakeRange(0,n)];
+    self.mockData = [self.mockData subdataWithRange:NSMakeRange(n,self.mockData.length-n)];
+    return chunk;
+}
 - (void)closeFile{}
 @end
 #define NSPipe MockPipe

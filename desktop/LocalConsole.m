@@ -340,9 +340,20 @@ static bool LocalAquaAccount(void) {
     return ok;
 }
 
-@interface FydetabConsoleText : NSTextView
+@interface FydetabConsoleText : NSTextView {
+    BOOL _pendingControl;
+}
+- (void)clearControl;
+- (void)interrupt:(id)sender;
 @property (nonatomic, copy) void (^writeBytes)(const void *, size_t);
 @end
+
+static const NSEventModifierFlags ConsoleControl =
+    NSEventModifierFlagControl | NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK;
+static const NSEventModifierFlags ConsoleCommand =
+    NSEventModifierFlagCommand | NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK;
+static const NSEventModifierFlags ConsoleOption =
+    NSEventModifierFlagOption | NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK;
 
 @implementation FydetabConsoleText
 - (void)drawRect:(NSRect)dirty {
@@ -361,23 +372,71 @@ static bool LocalAquaAccount(void) {
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
+// Keep only a local, one-key hint. A flagsChanged event can carry Control
+// even when the following printable key event has lost the modifier.
+// Never synthesize a chord from a bare letter or monitor other windows.
+- (void)flagsChanged:(NSEvent *)event {
+    NSEventModifierFlags flags = event.modifierFlags;
+    _pendingControl = self.window.isKeyWindow && self.window.firstResponder == self &&
+        (event.keyCode == kVK_Control || event.keyCode == kVK_RightControl) &&
+        (flags & ConsoleControl) && !(flags & (ConsoleCommand | ConsoleOption));
+    [super flagsChanged:event];
+}
+
+- (void)clearControl { _pendingControl = NO; }
+
+- (BOOL)resignFirstResponder {
+    [self clearControl];
+    return [super resignFirstResponder];
+}
+
+- (void)interrupt:(id)sender {
+    (void)sender;
+    [self clearControl];
+    const uint8_t etx = 3;
+    if (self.writeBytes) self.writeBytes(&etx, 1);
+    [self.window makeFirstResponder:self];
+}
+
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    // NSTextView may share a default menu between views. Leave it intact.
+    NSMenu *menu = [[super menuForEvent:event] copy] ?: [[NSMenu alloc] initWithTitle:@""];
+    if (menu.numberOfItems) [menu insertItem:NSMenuItem.separatorItem atIndex:0];
+    NSMenuItem *item = [menu insertItemWithTitle:@"中断当前命令" action:@selector(interrupt:)
+                                  keyEquivalent:@"" atIndex:0];
+    item.target = self;
+    return menu;
+}
+
 // Some input sources return an empty or translated string for a chord.
 // Resolve Control before filtering printable text. Keep an explicit layout
 // mapping (e.g. Dvorak) ahead of the physical C fallback.
 - (BOOL)sendControlKey:(NSEvent *)event interruptOnly:(BOOL)interruptOnly {
     NSEventModifierFlags flags = event.modifierFlags;
-    if (!self.writeBytes || event.type != NSEventTypeKeyDown ||
-        (flags & (NSEventModifierFlagCommand | NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)) ||
-        !(flags & (NSEventModifierFlagControl | NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK)))
-        return NO;
+    if (!self.writeBytes || event.type != NSEventTypeKeyDown) return NO;
+    BOOL hint = _pendingControl && self.window.isKeyWindow && self.window.firstResponder == self;
+    [self clearControl];
     NSString *plain = event.charactersIgnoringModifiers;
+    // Match Terminal's Command-period break only in the focused PTY.
+    // Leave Copy, other layouts and chords with extra modifiers to AppKit.
+    if (flags & ConsoleCommand) {
+        NSEventModifierFlags extra = ConsoleControl | ConsoleOption | NSEventModifierFlagShift |
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK | NSEventModifierFlagFunction;
+        if ((flags & extra) || !self.window.isKeyWindow || self.window.firstResponder != self ||
+            ![plain isEqualToString:@"."]) return NO;
+        const uint8_t etx = 3;
+        self.writeBytes(&etx, 1);
+        return YES;
+    }
+    if (!(flags & ConsoleControl) && !hint) return NO;
     unichar c = plain.length == 1 ? [plain characterAtIndex:0] : 0;
     if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     if (c < 'a' || c > 'z') {
         if (event.keyCode != kVK_ANSI_C) return NO;
         c = 'c';
     }
-    if (interruptOnly && (c != 'c' || (flags & NSEventModifierFlagOption))) return NO;
+    // Never turn ordinary text into Ctrl+D etc. on the strength of a hint.
+    if ((interruptOnly || !(flags & ConsoleControl)) && (c != 'c' || (flags & ConsoleOption))) return NO;
     // Write ETX once. The PTY owns VINTR, raw mode and foreground delivery.
     uint8_t control = (uint8_t)(c & 31);
     self.writeBytes(&control, 1);
@@ -392,8 +451,8 @@ static bool LocalAquaAccount(void) {
 - (void)keyDown:(NSEvent *)event {
     // The PTY (or the foreground program) is the only echo source. Never
     // insert typed text in the text view, even when terminal echo is disabled.
-    if (!self.writeBytes || (event.modifierFlags & NSEventModifierFlagCommand)) return;
     if ([self sendControlKey:event interruptOnly:NO]) return;
+    if (!self.writeBytes || (event.modifierFlags & ConsoleCommand)) return;
     NSString *text = event.characters;
     if (!text.length) return;
     unichar first = [text characterAtIndex:0];
@@ -489,7 +548,7 @@ static bool LocalAquaAccount(void) {
     _status.frame = NSMakeRect(14, 11, 616, 20);
     _status.autoresizingMask = NSViewWidthSizable;
     [content addSubview:_status];
-    NSButton *interrupt = [NSButton buttonWithTitle:@"中断  Ctrl+C" target:self action:@selector(interrupt:)];
+    NSButton *interrupt = [NSButton buttonWithTitle:@"中断  Ctrl+C" target:_view action:@selector(interrupt:)];
     interrupt.frame = NSMakeRect(637, 4, 154, 32);
     interrupt.autoresizingMask = NSViewMinXMargin;
     [content addSubview:interrupt];
@@ -501,11 +560,9 @@ static bool LocalAquaAccount(void) {
     return self;
 }
 
-- (void)interrupt:(id)sender {
-    (void)sender;
-    uint8_t c = 3;
-    if (!ConsoleWrite(&_pty, &c, 1)) NSBeep();
-    [self.window makeFirstResponder:_view];
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    [_view clearControl];
 }
 
 - (void)windowDidResize:(NSNotification *)notification {
@@ -577,6 +634,7 @@ static bool LocalAquaAccount(void) {
 }
 
 - (void)teardown {
+    [_view clearControl];
     [_timer invalidate];
     _timer = nil;
     ConsoleStop(&_pty);

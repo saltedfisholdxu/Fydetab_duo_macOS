@@ -1,6 +1,9 @@
 static void reset(void) {
     workspaceEvents=[NSNotificationCenter new];
-    toolMenus=powerRequests=terminals=0;
+    autoStreams=weatherStreams=weatherActivations=weatherYields=0;
+    weatherInstance=nil; weatherCold=NO;
+    aspectReports=aspectValue=0; secondScreen=NO; frameSize=NSMakeSize(100,100);
+    toolMenus=powerRequests=terminals=weatherOpens=weatherProbes=weatherState=weatherSamples=0; weatherHang=weatherFail=NO;
     noQuartz=loggedOut=offConsole=incompleteQuartz=NO;
     fakeOptions=validOptions; helperContext=nil; resourceTime=0;
     owner=uidReal=uidEffective=501;
@@ -26,7 +29,7 @@ static FydetabDesktop *start(void) {
     reset(); ++cases;
     FydetabDesktop *app=[FydetabDesktop new];
     app->_menuInfo=[NSMenuItem new]; app->_imageInfo=[NSMenuItem new];
-    app->_calendarItem=[NSMenuItem new];
+    app->_calendarItem=[NSMenuItem new]; app->_weatherItem=[NSMenuItem new];
     app->_menu=[NSMenu new];app->_panel=[NSPanel new];panelShows=0;
     app->_bits=FySession;
     return app;
@@ -383,6 +386,30 @@ static void startup(void) {
         advance(100);
         TARGET("D15 never launch automatic task after a manual action",launches==3 && printSysCalls==1 && imageCalls==1);
     }
+    app=start(); agentLive=YES;
+    frameSize=NSMakeSize(90,140); loggedOut=YES;
+    [app resumeDesktop]; loggedOut=NO; noScreen=YES;
+    [app resumeDesktop]; noScreen=NO; secondScreen=YES;
+    [app resumeDesktop]; secondScreen=NO;
+    frameSize=NSMakeSize(0,100); [app resumeDesktop];
+    frameSize=NSMakeSize(100,100); [app resumeDesktop];
+    TARGET("Ignore absent, inactive, multiple, empty and square screens", !aspectReports);
+    frameSize=NSMakeSize(90,100); [app resumeDesktop];
+    TARGET("Use the frame even when the visible frame is landscape", aspectReports==1 && aspectValue==1);
+    frameSize=NSMakeSize(70,100); [app resumeDesktop];
+    TARGET("Ignore size changes within one aspect", aspectReports==1);
+    frameSize=NSMakeSize(140,100); [app applicationDidChangeScreenParameters:nil]; advance(1);
+    TARGET("Report a desktop switch to landscape", aspectReports==2 && aspectValue==2);
+    for (int i=0;i<30;i++) {
+        frameSize=NSMakeSize((i&1)?140:70,100);
+        [app resumeDesktop];
+    }
+    TARGET("Bound orientation reports", aspectReports==8 && aspectValue==2);
+    app=start(); agentLive=YES; frameSize=NSMakeSize(140,100); [app schedule]; advance(80);
+    TARGET("Initial landscape reports once", aspectReports==1 && aspectValue==2);
+    [app applicationWillTerminate:nil]; frameSize=NSMakeSize(70,100); [app resumeDesktop];
+    TARGET("No reports after termination", aspectReports==1 && aspectValue==2);
+
     app=start();agentLive=YES;childDelay=5;[app schedule];advance(9);
     VERIFY(app->_painting);[app toggleBackdrop:nil];advance(90);
     TARGET("D16 manual overlay survives late auto completion",shown==1 && !hidden && app->_desktop);
@@ -392,7 +419,8 @@ static void startup(void) {
         if(mode==3) owner=502;
         unavailableUser=mode==4;
         [app schedule];advance(100);
-        key(app,1);key(app,2);[app showTools:nil];[app power:nil];[app terminal:nil];advance(101);
+        key(app,1);key(app,2);[app showTools:nil];[app power:nil];[app terminal:nil];[app checkWeather:nil];advance(101);
+        TARGET("No Weather outside active session", !weatherOpens && !weatherProbes && !weatherStreams && !autoStreams);
         TARGET("D17 unavailable display or session blocks keys and buttons",!toolMenus && !powerRequests &&
                !terminals && !panelShows && !launches && !testBit(app,FyPowerRequested));
         owner=501;noScreen=offConsole=loggedOut=unavailableUser=NO;
@@ -413,6 +441,72 @@ static void startup(void) {
         TARGET("D19c Calendar request limited to one",!app->_calendarItem.enabled &&
                [app->_calendarItem.title isEqual:@"本次登录已检查日历"]);
         FyWidgetManualUsed=NO;
+        TARGET("Weather never opens automatically", !weatherOpens && app->_weatherItem.enabled && !weatherStreams && autoStreams==1);
+        weatherFail=YES; [app checkWeather:nil]; advance(125);
+        TARGET("Allow retry on failed Weather launch", weatherOpens==1 && !app->_weatherRequested);
+        weatherFail=NO; [app checkWeather:nil]; [app checkWeather:nil]; advance(144);
+        TARGET("One active login and one manual stream even after launch failure", autoStreams==1 && weatherStreams==1);
+        TARGET("Weather waits and resists re-entry", weatherOpens==2 && !weatherProbes);
+        loggedOut=mode==1;
+        advance(146);
+        TARGET("Weather callback checks session", weatherProbes==(mode==1 ? 0 : 1));
+        TARGET("Weather tracks a short-lived instance across its launch callback",
+               weatherSamples==(mode==1 ? 0u : 1u) && weatherState==(mode==1 ? 0u : 15u));
+    }
+    {
+        app=start(); advance(30); weatherHang=YES;
+        [app checkWeather:nil]; advance(51);
+        TARGET("Missing NSWorkspace callback cannot stall the check",
+               weatherStreams==1 && weatherState==32 && weatherSamples==1 && weatherProbes==1 && !app->_weatherRequested);
+    }
+    // A first foreground event can precede the first frame by tens of
+    // seconds. A user clicking again after visiting Notification Center
+    // must be able to return to that same now-warm Weather instance.
+    {
+        app=start(); weatherCold=YES;
+        [app checkWeather:nil]; advance(1); weatherInstance.active=YES;
+        advance(22); [app showTools:nil];
+        TARGET("Foreground Weather does not reactivate itself", !app->_weatherItem.enabled);
+        [app checkWeather:nil]; advance(54);
+        TARGET("No timed focus shift while waiting for first frames", !weatherActivations);
+        weatherInstance.active=NO; [app showTools:nil];
+        TARGET("Previously active Weather can return from Notification Center", app->_weatherItem.enabled);
+        [app checkWeather:nil]; advance(56);
+        weatherInstance.active=NO; [app checkWeather:nil]; advance(66);
+        TARGET("Already observed Weather gets one warm request and no relaunch",
+               weatherYields==1 && weatherActivations==1 && weatherOpens==1 && weatherStreams==1 &&
+               weatherSamples==1 && weatherState==7 && weatherProbes==2);
+    }
+    // boot-82: launch finished, no foreground by +20, first frames only near +48.
+    for (int mode=0; mode<6; ++mode) {
+        app=start(); weatherCold=YES;
+        [app checkWeather:nil]; advance(19);
+        [app checkWeather:nil]; advance(21);
+        TARGET("Weather stays single-flight until first directory snapshot",
+               weatherOpens==1 && weatherStreams==1 && weatherProbes==1 && !weatherSamples);
+        [app showTools:nil];
+        TARGET("Boot-82 inactive Weather can be brought forward once", app->_weatherItem.enabled);
+        advance(48);
+        TARGET("No timed focus change", !weatherActivations);
+        if (mode==1) weatherInstance.active=YES;
+        if (mode==2) weatherInstance.terminated=YES;
+        if (mode==3) loggedOut=YES;
+        if (mode==4) [app applicationWillTerminate:nil];
+        if (mode!=5) { [app checkWeather:nil]; [app checkWeather:nil]; }
+        advance(51);
+        weatherInstance.active=NO;
+        advance(66);
+        TARGET("Warm activation is explicit, bounded and instance specific",
+               weatherActivations==(mode==0 ? 1u : 0u) && weatherYields==weatherActivations && weatherOpens==1 && weatherStreams==1);
+        const BOOL ended=mode==3 || mode==4;
+        TARGET("Late directory and foreground probes respect session lifetime",
+               weatherProbes==(ended?1:2) && weatherSamples==(ended?0u:1u) &&
+               weatherState==(ended?0u:mode==2?11u:mode==5?3u:7u));
+        if (!ended) {
+            [app checkWeather:nil];
+            TARGET("Expired opportunity never reopens Weather",
+                   weatherOpens==1 && weatherActivations==(mode==0 ? 1u : 0u));
+        }
     }
     for(int mode=0;mode<2;mode++) {
         app=start();noQuartz=mode==0;incompleteQuartz=mode==1;[app schedule];advance(40);
