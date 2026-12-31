@@ -110,10 +110,28 @@ def fixtures():
         for second in (ipad, darwin):
             mixed = iter([first, marker, "fydetab: desktop state=0xffff", second])
             assert summarize(mixed) == {"os":"multiple-boots", "line":4}
-    for release in ("19.1", "19.2", "19.3", "19.4", "19.6", "19.7", "19.8"):
+    for release in ("19.1", "19.2", "19.3", "19.4", "19.6", "19.7", "19.8", "19.9", "19.10", "19.11", "19.12", "19.13", "19.14"):
         assert summarize([darwin, marker.replace("19.4",release)])["kernel_release"] == release
-    for bad in ("19", "19.0", "19.40", "19.5", "19.4 SENSITIVE"):
+    for bad in ("19", "19.0", "19.40", "19.5", "19.100", "19.110", "19.120", "19.130", "19.140", "19.15", "19.10 SENSITIVE", "19.4 SENSITIVE"):
         assert "kernel_release" not in summarize([darwin, marker.replace("19.4",bad)])
+    battery = "fydetab-power: battery 68% 11437 mV -769 mA sbs=0xc0 sc=0 ext=0 chrg=0"
+    start = "fydetab: audio: request 0 (start out), want=0x1"
+    mix = ("fydetab: audio: plug-in: 171 writes (512 frames/io, 87552 total); "
+           "ahead 1410..1529 behind 0..0; mix peak 11943; in_miss 0; intv 168 0 0 0 0 2")
+    light = "fydetab-power: brightness=79%"
+    invalid = [x+" SENSITIVE" for x in (battery, start, mix, light)] + [
+        battery.replace("68%","101%"), battery.replace("-769","-32769"), light.replace("79","101"),
+        start.replace("0x1", "0"), mix.replace("11943","70000"),"fydetab: audio: request 1 (stop out), want=0"]
+    stats = summarize([darwin, marker.replace("19.4","19.14"), battery, start, mix, light,
+                       "fydetab: widget-log=0xa019", *invalid])
+    assert stats["battery_latest"] == dict(percent=68, mv=11437, ma=-769, external=False, charging=False)
+    assert stats["brightness_initial"] == 79
+    assert stats["audio_last_mix"] == dict(writes=171, frames=87552, peak=11943)
+    assert stats["counts"]["audio_output_requests"] == 1
+    assert stats["widget_log"][0]["categories"] == ["app_reload_failed", "daemon_success", "desktop_loaded"]
+    empty = summarize([darwin,*invalid])
+    assert not (set(empty) & {"battery_latest", "brightness_initial", "audio_last_mix"})
+    assert not empty["counts"].get("audio_output_requests")
     assert summarize([darwin,"boot-args = cpumask=31 cpumask=255"])["args"]["cpumask"]=="invalid"
     d = summarize([darwin, "boot-args = cpumask=255 fyde-ui=1 fydetab-bt=1 fydetab-wifi=5 misc=SENSITIVE",
         "owner Data: GPU addon 14 files, 6 written, 8 same, 0 failed (0)",
@@ -181,6 +199,76 @@ def fixtures():
         weather=4, photos_registry=3, manual=True)]
     assert "PhotosReliveWidget" in json.dumps(checked) and "SENSITIVE" not in json.dumps(checked)
     assert len(summarize([darwin] + ["fydetab: widget-state=0"]*8)["widget_state"]) == 4
+    observed = summarize([darwin, "fydetab: session-exec Weather[81]",
+        "fydetab: session-exec WeatherWidget[82]", "fydetab: session-exec WeatherHelper[83]",
+        "fydetab: weather-state=0x40", "fydetab: weather-state=0x7 SENSITIVE",
+        "fydetab: weather-state=0xf", "fydetab: weather-state=0x3",
+        "fydetab-usb: shift_usb=1 shift_chord=1 shift_hid=0 shift_array=1",
+        "fydetab-usb: shift_usb=2 shift_chord=0 shift_hid=0 shift_array=0",
+        "fydetab-usb: shift_usb=1 ctrl_chord=0 shift_hid=0 shift_array=0",
+        "fydetab-usb: shift_usb=0 shift_chord=0 shift_hid=0 shift_array=0 SENSITIVE",
+        "fydetab-usb: ctrl_usb=0 ctrl_chord=0 ctrl_hid=0 ctrl_array=0",
+        "fydetab-usb: ctrl_usb=1 ctrl_chord=1 ctrl_hid=1 ctrl_array=0",
+        "fydetab-usb: ctrl_usb=2 ctrl_chord=1 ctrl_hid=0 ctrl_array=1",
+        "fydetab-usb: ctrl_usb=0 ctrl_chord=0 ctrl_hid=0 ctrl_array=0 SENSITIVE"])
+    assert '"Weather"' in json.dumps(observed) and 'WeatherWidget' in json.dumps(observed)
+    assert 'WeatherHelper' not in json.dumps(observed)
+    assert observed['weather_state'] == dict(opened=True, launched=True, active=True, terminated=True,
+        hidden=False, failed=False)
+    assert observed['shift_path'] == dict(usb=True, chord=True, hid=False, array=True)
+    assert observed['ctrl_path'] == dict(usb=True, chord=True, hid=True, array=False)
+    retry = "mali: user: [Weather] fe: weather-fc: "
+    orient = summarize([darwin, "boot-args = fy-cw=1",
+                        "FydetabDisplay: display-scale=2 display-rotation=90",
+                        "FydetabDisplay: display-scale=2 display-rotation=180 SENSITIVE",
+                        "fydetab: screen-aspect=1", "fydetab: screen-aspect=2",
+                        "fydetab: screen-aspect=1 SENSITIVE", "fydetab: screen-aspect=3",
+                        retry+"retry accepted", retry+"retry refused", retry+"rebuild unavailable",
+                        retry+"retry accepted SENSITIVE", retry.replace("Weather", "WeatherWidget")+"retry accepted"])
+    assert orient["args"]["fy-cw"] == 1
+    assert orient["panel_rotation_request"] == 90 and orient["desktop_aspect"] == "landscape"
+    for name in ("retry_accepted", "retry_refused", "rebuild_unavailable"):
+        assert orient["counts"]["weather_fc_"+name] == 1
+    assert "desktop_aspect" not in summarize([darwin, "FydetabDisplay: display-scale=2 display-rotation=90"])
+    version = "fydetab: macOS b19.12 halt-policy=after-drain"
+    cw = summarize([darwin, version, "FydetabDisplay: cw90 logical=2560x1600 physical=1600x2560",
+                    "FydetabDisplay: cw90 slot=2 copy_us=3670", "FydetabDisplay: cw90 slot=3 copy_us=999 SENSITIVE",
+                    "FydetabDisplay: cw90 skip=2", "FydetabDisplay: cw90 skip=6",
+                    "fydetab: widget-log=0xa019", "fydetab: screen-aspect=2"])
+    assert cw["cw90"] == dict(configured=True, copy_us=[3670], skips=[2])
+    assert cw["widget_log"][0]["categories"] == ["app_reload_failed", "daemon_success", "desktop_loaded"]
+    old = summarize([darwin, version.replace("19.12","19.11"), "fydetab: widget-log=0xa019"])
+    assert old["widget_log"][0]["categories"] == ["container", "descriptor", "discovery"]
+    assert "cw90" not in old
+    profile = "FydetabDisplay: cw90 slot=2 copy_us=2345 frame=512 map=20 sync=400 rotate=1100 unmap=25 clean=800 helped=23"
+    current = summarize([darwin, version.replace("19.12","19.13"),
+                         "FydetabDisplay: cw90 logical=2560x1600 physical=1600x2560",
+                         profile, profile+" SENSITIVE", profile.replace("=23", "=58"),
+                         profile.replace("800 helped", "799 helped"), profile.replace("helped=23","helped=41"),
+                         "FydetabHid: gestures=0x1", "FydetabHid: gestures=0xf",
+                         "FydetabHid: gestures=0x1f SENSITIVE", "FydetabHid: gestures=0x20",
+                         "fydetab: widget-log=0xa019"])
+    assert current["cw90"]["copy_us"] == [2345]
+    assert current["cw90"]["phases"] == [dict(frame=512, map_us=20, sync_us=400, rotate_us=1100,
+                                               unmap_us=25, clean_us=800, helper_bands=23)]
+    assert current["gestures"] == dict(pair=True, vertical=True, horizontal=True, right_click=True, error=False)
+    assert current["widget_log"][0]["categories"] == cw["widget_log"][0]["categories"]
+    assert summarize([darwin, "FydetabHid: gestures=0x11"])["gestures"]["error"]
+    samples = ["0x21c1", "0x9100", "0x8000", "0x10000", "0x2000 SENSITIVE",
+               "0xa002", "0x1000", "0x4000"]
+    logs = summarize([darwin] + ["fydetab: widget-log=" + s for s in samples])["widget_log"]
+    assert logs == [dict(line=2, status=2, manual=False, categories=["container","weather_reload","timeline","archive"]),
+                    dict(line=7, status=2, manual=True, categories=["protection"])]
+    scopes = summarize([darwin, "fydetab: widget-log=0x1000", "fydetab: widget-log=0x1a040",
+                         "fydetab: widget-log=0x12040", "fydetab: widget-log=0xa040",
+                         "fydetab: widget-log=0x11000", "fydetab: widget-log=0x20001"])
+    assert scopes["calendar_log"] == dict(line=4, status=2, categories=["calendar_reload"])
+    assert len(scopes["widget_log"]) == 2 and scopes["widget_log"][-1]["categories"] == ["weather_reload"]
+    for status in (1, 3, 4, 5, 6):
+        assert summarize([darwin, f"fydetab: widget-log={status << 12:#x}"])["widget_log"] == [
+            dict(line=2, status=status, manual=False, categories=[])]
+    assert not summarize([darwin, "fydetab: widget-log=0x2000", "fydetab: widget-log=0x7000"])["widget_log"]
+    print("PASS b19.9 bounded numeric Chrono error classes and query status")
     print("PASS b19.8 menu details, bounded widget masks, directory stages and photo events")
     counters = "mali: user: status: vktarget hit=70 miss=123 spareMiB=8 evict=4 oom=1"
     good = summarize([darwin, counters, counters+" SENSITIVE", counters.replace("70","-1"),
@@ -256,7 +344,7 @@ def fixtures():
     for bad in ("", "SENSITIVE", "32768-enabled SENSITIVE", "32768-inherited loop=5us",
                 "50 SENSITIVE", "50 off_ms=2000", "-1", "2001", "unknown"):
         assert summarize([darwin, prefix+bad, stages+bad])["bt"] == {}
-    print("PASS 4 boot orders, releases 19.1-19.4 and 19.6-19.8, 21 clock/reset combinations and malformed samples")
+    print("PASS 4 boot orders, releases 19.1-19.4 and 19.6-19.14, 21 clock/reset combinations and malformed samples")
     for name in ("hostwake-output","bdaddr-zero", "bdaddr-ff", "bdaddr-uniform", "bdaddr-group", "bdaddr-template"):
         d = summarize([darwin, "fydetab-bt: " + name + " map=7 loop=1400us reset=1 valid-address=0 SENSITIVE"])
         assert d["bt"]["error"] == name and "SENSITIVE" not in json.dumps(d)

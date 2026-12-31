@@ -13,14 +13,14 @@ from pathlib import Path
 import re
 
 # Do not copy arguments, source text, identifiers of networks, or personal paths.
-REQUESTS = ("cpumask", "fydetab-vc-keep", "fyde-ui", "fydetab-wifi", "fydetab-bt",
+REQUESTS = ("cpumask", "fydetab-vc-keep", "fy-cw", "fyde-ui", "fydetab-wifi", "fydetab-bt",
             "mali-stock-slabs", "mali-term-metal", "mali-icon-metal", "data-reset")
 CLIENTS = frozenset("""
 WindowServer loginwindow SecurityAgent usermanagerd Finder Dock iconservicesagent
 MenuBarAgent ControlCenter SystemUIServer WindowManager WallpaperAgent Mail
 VTDecoderXPCService TextInputMenuAgent NotificationCenter Terminal login zsh bash
 Fydetab fydetab-wifi WallpaperAerialsExtension WallpaperImageExtension bluetoothd
-BlueTool configd chronod CalendarWidgetExtension WorldClockWidget WeatherWidget PhotosReliveWidget
+BlueTool configd chronod CalendarWidgetExtension WorldClockWidget Weather WeatherWidget PhotosReliveWidget
 calaccessd containermanagerd linkd""".split()) | {"Problem Reporter"}
 # Ordered to match desktop/DesktopPolicy.h. Most flags are latched by the app.
 FLAGS = ("Session", "ToolsKey", "PowerKey", "MenuProcess", "TopInset",
@@ -190,7 +190,7 @@ def summarize(lines):
     result = {}
     session, events = [], []
     menu_diag, menu_trace, console_stages, pty_data = [], [], [], []
-    menu_details, widget_trace, widget_state = [], [], []
+    menu_details, widget_trace, widget_state, widget_log = [], [], [], []
     wifi, bt, gpu, terminal = {},{},{},{}
     args = {}
     counts = Counter()
@@ -282,6 +282,81 @@ def summarize(lines):
                 menu_trace.append(dict(line=row, system_rc=v&255, fallback_rc=(v>>8)&255,
                     system_flags=(v>>16)&15, fallback_flags=(v>>20)&15, attempt=(v>>24)&15,
                     present=bool(v & (1<<28)), loaded=bool(v & (1<<29)), system_path=bool(v & (1<<30))))
+        if m := re.fullmatch(r"fydetab-usb: (ctrl|shift)_usb=([01]) \1_chord=([01]) \1_hid=([01]) \1_array=([01])", line):
+            result[m[1] + "_path"] = dict(zip(("usb", "chord", "hid", "array"), (x == "1" for x in m.groups()[1:])))
+        if m := re.fullmatch(r"FydetabDisplay: display-scale=[0123] display-rotation=(0|90|180|270)", line):
+            result["panel_rotation_request"] = int(m[1])
+        if m := re.fullmatch(r"fydetab-power: brightness=([0-9]{1,3})%", line):
+            if int(m[1]) <= 100:
+                result["brightness_initial"] = int(m[1]) or None
+        if m := re.fullmatch(r"fydetab-power: battery ([0-9]{1,3})% ([0-9]{1,5}) mV (-?[0-9]{1,5}) mA "
+                             r"sbs=(?:0|0x[0-9a-f]{1,4}) sc=(?:0|0x[0-9a-f]{1,4}) ext=([01]) chrg=([01])", line):
+            pct, mv, ma, ext, charging = map(int, m.groups())
+            if pct <= 100 and 0 < mv <= 65535 and -32768 <= ma <= 32767:
+                result["battery_latest"] = dict(percent=pct, mv=mv, ma=ma, external=bool(ext), charging=bool(charging))
+        if re.fullmatch(r"fydetab: audio: request 0 \(start out\), want=0x[13]", line):
+            counts["audio_output_requests"] += 1
+        if m := re.fullmatch(r"fydetab: audio: plug-in: ([0-9]{1,10}) writes \([0-9]{1,10} frames/io, "
+                             r"([0-9]{1,10}) total\); ahead -?[0-9]{1,10}\.\.-?[0-9]{1,10} "
+                             r"behind -?[0-9]{1,10}\.\.-?[0-9]{1,10}; mix peak ([0-9]{1,5}); "
+                             r"in_miss [0-9]{1,10}; intv(?: [0-9]{1,10}){6}", line):
+            writes, frames, peak = map(int, m.groups())
+            if max(writes, frames) < 2**32 and peak <= 32768:
+                result["audio_last_mix"] = dict(writes=writes, frames=frames, peak=peak)
+        if m := re.fullmatch(r"FydetabHid: gestures=0x([0-9a-f]{1,2})", line):
+            gesture_bits = int(m[1], 16)
+            if 0 < gesture_bits < 32:
+                keys = ("pair", "vertical", "horizontal", "right_click", "error")
+                result["gestures"] = {key: bool(gesture_bits & (1 << i)) for i, key in enumerate(keys)}
+        if line == "FydetabDisplay: cw90 logical=2560x1600 physical=1600x2560":
+            result["cw90"] = dict(configured=True, copy_us=[], skips=[])
+        if "cw90" in result:
+            cw = result["cw90"]
+            if m := re.fullmatch(r"FydetabDisplay: cw90 slot=[0-3] copy_us=(\d{1,9})", line):
+                if len(cw["copy_us"]) < 4:
+                    cw["copy_us"].append(int(m[1]))
+            if m := re.fullmatch(
+                    r"FydetabDisplay: cw90 slot=[0-3] copy_us=(\d{1,9}) frame=(\d{1,4}) map=(\d{1,9}) "
+                    r"sync=(\d{1,9}) rotate=(\d{1,9}) unmap=(\d{1,9}) clean=(\d{1,9}) helped=(\d{1,2})", line):
+                total, frame, *times, helped = map(int, m.groups())
+                if (1 <= frame <= 8192 and total == sum(times) and helped <= 40
+                        and len(cw["copy_us"]) < 23):
+                    cw["copy_us"].append(total)
+                    fields = ("map_us", "sync_us", "rotate_us", "unmap_us", "clean_us")
+                    cw.setdefault("phases", []).append(dict(zip(fields, times), frame=frame, helper_bands=helped))
+            if m := re.fullmatch(r"FydetabDisplay: cw90 skip=([1-5])", line):
+                if len(cw["skips"]) < 4:
+                    cw["skips"].append(int(m[1]))
+            if m := re.fullmatch(r"FydetabDisplay: cw90 rejected=([1-5]) dims=(\d{1,5})x(\d{1,5})", line):
+                if len(cw.setdefault("rejected", [])) < 4:
+                    cw["rejected"].append(numbers(row, "reason width height", m))
+        if m := re.fullmatch(r"fydetab: screen-aspect=([12])", line):
+            result["desktop_aspect"] = "landscape" if m[1] == "2" else "portrait"
+        if m := re.fullmatch(r"mali: user: \[Weather\] fe: weather-fc: (retry accepted|retry refused|rebuild unavailable)", line):
+            counts["weather_fc_" + m[1].replace(" ", "_")] += 1
+        if m := re.fullmatch(r"fydetab: weather-state=(0x[0-9a-f]{1,2}|0)", line):
+            v = int(m[1], 16)
+            if v < 64 and "weather_state" not in result:
+                names = ("opened", "launched", "active", "terminated", "hidden", "failed")
+                result["weather_state"] = {name: bool(v & (1 << i)) for i, name in enumerate(names)}
+        if m := re.fullmatch(r"fydetab: widget-log=(0x[0-9a-f]{1,5})", line):
+            v = int(m[1], 16)
+            status, manual = (v >> 12) & 7, bool(v & 0x8000)
+            classes = ("container", "protection", "database", "descriptor", "discovery", "reload_request",
+                       "weather_reload", "timeline", "archive", "before_unlock", "restricted", "store_blocked")
+            if v >> 15 == 1 and result.get("kernel_release") in ("19.12", "19.13", "19.14"):
+                classes = ("app_reload_failed", "extension_request", "daemon_no_keys", "daemon_success",
+                           "desktop_loaded", "reload_request", "weather_reload", "timeline_failed",
+                           "archive_failed", "desktop_failed", "restricted", "store_blocked")
+            valid = 1 <= status <= 6 and (status == 2) == bool(v & 4095)
+            if v >> 15 == 2 and valid and "calendar_log" not in result:
+                names = (*classes[:6], "calendar_reload", *classes[7:])
+                result["calendar_log"] = dict(line=row, status=status,
+                    categories=[name for i, name in enumerate(names) if v & (1 << i)])
+            if (v <= 0xffff and valid
+                    and not any(item["manual"] == manual for item in widget_log)):
+                widget_log.append(dict(line=row, status=status, manual=manual,
+                                       categories=[name for i, name in enumerate(classes) if v & (1 << i)]))
         if m := re.fullmatch(r"fydetab: widget-state=(0x[0-7]?[0-9a-f]{1,3}|0)", line):
             v = int(m[1], 0)
             stages = {name: (v >> (3*i)) & 7
@@ -328,7 +403,7 @@ def summarize(lines):
             observe(row,m[1],int(m[2]))
         if line.startswith(("fydetab-wifi:", "fydetab-bt:", "FydetabEthernet:")):
             radio(row,line,wifi,bt)
-        if m := re.fullmatch(r"fydetab: macOS b(19\.[1234678]) halt-policy=after-drain",line):
+        if m := re.fullmatch(r"fydetab: macOS b(19\.(?:[12346789]|10|11|12|13|14)) halt-policy=after-drain",line):
             result["kernel_release"]=m[1]
         for message,field in (("halt requested, waiting for filesystem drain", "halt_requested_line"),
                               ("halt watchdog armed after drain (6s)", "halt_drained_line"),
@@ -408,7 +483,7 @@ def summarize(lines):
         return {"os":"unknown"}
     if longest:
         longest["observed"]=describe_unchanged(longest,observations)
-    result.update(menu_details=menu_details, widget_trace=widget_trace, widget_state=widget_state)
+    result.update(menu_details=menu_details, widget_trace=widget_trace, widget_state=widget_state, widget_log=widget_log)
     result.update(menu_diag=menu_diag,menu_trace=menu_trace,console_stages=console_stages,pty_data=pty_data)
     result.update(args=args,session=session,desktop=events,counts=counts,wifi=wifi,bt=bt,
                   gpu=gpu,terminal=terminal,last_display=last_disp,

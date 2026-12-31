@@ -194,6 +194,10 @@ def verify_profiles(standalone, overlay):
     exec(gate_src, {"entries": standalone, "dual_entries": overlay,
                     "ids": [e["id"] for e in standalone], "dual_ids": [e["id"] for e in overlay]})
 verify_profiles(standalone, mac_entries)
+for menu in (standalone, mac_entries):
+    for entry in menu:
+        cw = [a for a in entry.get("args","").split() if a.partition("=")[0]=="fy-cw"]
+        assert cw == (["fy-cw=1"] if entry["id"] in ("macos-live-log", "macos-bound-log", "macos-login-log") else [])
 for target, key, change in (("reset", "args", "ca-mask-safe=1"), ("shutdown", "action", "reset"),
                             ("macos-live-log", "args", "fydetab-vc-keep=1"),
                             ("macos-gui", "args", "ca-mask-safe=1"),
@@ -207,7 +211,7 @@ for target, key, change in (("reset", "args", "ca-mask-safe=1"), ("shutdown", "a
     except SystemExit:
         continue
     sys.exit(f"FAIL: Gate 4 accepted a malformed {target} entry")
-for target, override in (("macos-bound-log", "offline-hid-input=1"), ("macos-bound-log", "cpumask=31"), ("macos-live-log", "offline-hid-input=2"),
+for target, override in (("macos-live-log", "fy-cw=0"), ("macos-gui", "fy-cw=1"), ("macos-bound-log", "offline-hid-input=1"), ("macos-bound-log", "cpumask=31"), ("macos-live-log", "offline-hid-input=2"),
                          ("macos-gui", "vmm-hide=other"), ("macos-safe-1cpu", "vmm-hide=bluetoothd"),
                          ("macos-gui", "fyde-ui=1"), ("macos-safe-1cpu", "fydetab-bt=1"),
                          ("macos-live-log", "fydetab-wifi=0"), ("macos-init-data", "fyde-ui=1"),
@@ -223,7 +227,7 @@ for target, override in (("macos-bound-log", "offline-hid-input=1"), ("macos-bou
     except SystemExit:
         continue
     sys.exit(f"FAIL: Gate 4 accepted unintended {target} option {override}")
-print("PASS: Gate 4 in standalone and dual menus, 25 invalid profiles rejected")
+print("PASS: Gate 4 in standalone and dual menus, 27 invalid profiles rejected")
 if [e["id"] for e in mac_entries] != mac_ids:
     sys.exit("FAIL: unexpected macOS menu order")
 for e in mac_entries:
@@ -403,6 +407,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror "$DEVICE/package/LinkStubs.c" "$TMP/test-l
 echo "== [8/22] test-usb-hid-host.cpp (USB HID descriptor, Consumer bitmap, 90-deg touchpad, kbd/mouse rings) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror "$DEVICE/package/FydetabUsb/tests/test-usb-hid-host.cpp" -o "$TMP/test-usb-hid"
 "$TMP/test-usb-hid"
+python3 -B "$DEVICE/scripts/test-keyboard-hid.py"
+python3 -B "$DEVICE/scripts/test-touch-hid.py"
 
 echo "== [9/22] test-vop-fence-host.cpp (VOP2 direct-scanout Mali fence state machine, ASan+UBSan) =="
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined "$DEVICE/package/FydetabVopDirect/tests/test-vop-fence-host.cpp" -o "$TMP/test-vop-fence"
@@ -417,6 +423,7 @@ python3 -B "$DEVICE/scripts/test-icon-tls.py"
 
 echo "== [12/22] test-metal-session.py (Metal policy, CA mask options, AIR64 CoreImage external names, ASan+UBSan) =="
 python3 -B "$DEVICE/scripts/test-metal-session.py"
+python3 -B "$DEVICE/scripts/test-weather-render.py"
 
 echo "== [13/22] test-metal-alias.py (0005 EntryNotFound/specializedName ASan+UBSan + 0006 multi-linked SPIR-V) =="
 python3 -B "$DEVICE/scripts/test-metal-alias.py"
@@ -444,10 +451,26 @@ python3 -B "$DEVICE/scripts/test-local-console.py"
 
 echo "== [20/22] Aqua-only desktop controls, shutdown dialog, signed resources =="
 python3 -B "$DEVICE/scripts/test-desktop.py"
+python3 -B "$DEVICE/scripts/test-board-controls.py"
+python3 -B "$DEVICE/scripts/test-speaker-test.py"
+python3 -B "$DEVICE/package/FydetabPower/test-brightness.py"
+python3 -B "$DEVICE/scripts/test-wallpaper-refresh.py"
 python3 -B "$DEVICE/scripts/test-widget-registration.py"
 
-echo "== [21/22] Halt ordering and emergency power delay =="
+echo "== [21/23] Halt ordering, emergency power delay and display rotation =="
 python3 -B "$DEVICE/scripts/test-halt-sequence.py"
+python3 -B "$DEVICE/scripts/test-console-rotation.py"
+python3 -B "$DEVICE/scripts/test-folio-vop.py"
+c++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$DEVICE/package/FydetabVopDirect" -I"$DEVICE/../refs/UniXNU/drivers/GopFramebuffer" \
+    "$DEVICE/package/FydetabVopDirect/tests/test-folio-scanout.cpp" -o "$TMP/test-folio"
+"$TMP/test-folio"
+c++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$DEVICE/package/FydetabVopDirect" -I"$DEVICE/../refs/UniXNU/drivers/GopFramebuffer" \
+    "$DEVICE/package/FydetabVopDirect/tests/test-folio-workers.cpp" -o "$TMP/test-folio-workers"
+for helpers in -1 0 1 3; do
+    "$TMP/test-folio-workers" "$helpers"
+done
 
 echo "== [22/23] Session telemetry and log privacy =="
 python3 -B "$DEVICE/scripts/test-session-report.py"

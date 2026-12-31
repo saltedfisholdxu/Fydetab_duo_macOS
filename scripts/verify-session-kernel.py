@@ -14,6 +14,14 @@ import sys
 LLVM = Path(os.environ.get("LLVM_BIN", "/opt/homebrew/opt/llvm/bin"))
 NM = LLVM / "llvm-nm"
 MC = LLVM / "llvm-mc"
+DISPLAY_START = "__ZN19NativeLegacyDisplay13startHardwareEv"
+DISPLAY_KICK = "__ZN19NativeLegacyDisplay13kickSwapQueueEv"
+DISPLAY_COPY = "__ZN19NativeLegacyDisplay9copyFolioEP18IOMemoryDescriptoryyPKjS3_bRj"
+DISPLAY_WAIT = "__ZN19NativeLegacyDisplay8gpuWroteEPK25OriginalLegacySwapRequestPKNS_10DirectSlotEPNS_10E1SnapshotE"
+DISPLAY_FLIP = "__ZN19NativeLegacyDisplay4flipEjjPKNS_10DirectSlotE"
+DISPLAY_ROTATE = "__ZN5folioL11rotateFrameEPjPKhy"
+DISPLAY_BAND = "__ZN5folioL10rotateBandEPjPKhyj"
+DISPLAY_WORKER = "__ZN5folio8BandPool3runEPvi"
 MATCHER = "_fydetab_session_name"
 SWPAC_PATCH = "_pipa_swpac_try_patch"
 SWPAC_HEADER = "_fydetab_swpac_main_header"
@@ -40,7 +48,7 @@ LABELS = (
     "Terminal", "login", "zsh", "bash", "Fydetab", "fydetab-wifi",
     "WallpaperAerialsExtension", "WallpaperImageExtension",
     "bluetoothd", "BlueTool", "configd",
-    "chronod", "CalendarWidgetExtension", "WorldClockWidget", "WeatherWidget", "PhotosReliveWidget",
+    "chronod", "CalendarWidgetExtension", "WorldClockWidget", "Weather", "WeatherWidget", "PhotosReliveWidget",
     "calaccessd", "containermanagerd", "linkd",
 )
 EVENTS = {
@@ -73,6 +81,7 @@ def segments(data):
 
 def disassemble(path, data, mapped):
     funcs = [
+        DISPLAY_START, DISPLAY_KICK, DISPLAY_COPY, DISPLAY_ROTATE, DISPLAY_BAND, DISPLAY_WORKER,
         MATCHER, SWPAC_PATCH, SWPAC_HEADER, *EVENTS, "_stack_init", "_kernel_bootstrap", "_sleh_invalid_stack", VECTOR,
         KEYSTORE_PROBE, GPU_CONNECT_GRANT, KOBJ_MAP_GRANT, KOBJ_SERVER,
         "_native_legacy_display_late_probe", "_fydetab_ethernet_probe", "_fydetab_wifi_start",
@@ -82,6 +91,7 @@ def disassemble(path, data, mapped):
         "_reboot_kernel", "_fydetab_arm_halt_after_drain", "_fydetab_halt_watchdog",
     ]
     needed = set(funcs + [
+        "_IOLockSleep", "_IOLockWakeup", DISPLAY_WAIT, DISPLAY_FLIP, "_flush_dcache64", "_fydetab_vop_scanout_available",
         SWPAC_SKIPS, SWPAC_BATCH, SWPAC_APPLY,
         "_strncmp", "_printf", "_vprintf", "_kprintf", "_proc_unlock",
         "_kernel_stack_size", "_unixnu_kernel_stack_shift",
@@ -132,6 +142,63 @@ def disassemble(path, data, mapped):
                 asm += f" -> {pc + int(direct[1]):#x}"
             code[pc] = asm
     return symbols, bounds, code
+
+
+def verify_rotation_order(span, asm, guards, flush, rotate):
+    """Check both timing and unsampled branches in the linked ARM64 copy.
+
+    A compiler may sink the common output flush ahead of a later basic
+    block containing rotateFrame. Follow the branch targets. Reject each
+    route to rotateFrame without a slot check and exactly one input flush.
+    The slow scale/half path shares the final flush without rotateFrame.
+    """
+    clean = [pc for pc in flush if asm.get(pc - 8) == "mov w1, #16384000"
+             and asm.get(pc + 4) == "dsb sy"]
+    require(len(clean) == 1 and len(flush) in (2, 3) and len(rotate) == 1 and guards,
+            "CW90 cache calls, frame size and dsb sy")
+    pending = [(span.start, False, None, False, False)]
+    seen, finished = set(), set()
+    while pending:
+        state = pending.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        pc, guarded, source, rotated, cleaned = state
+        require(pc in span, "CW90 branch outside copyFolio")
+        text = asm[pc]
+        op = text.split()[0]
+        if pc in guards:
+            guarded = True
+        if pc in clean:
+            require(source and not cleaned, "CW90 missing input or repeated output flush")
+            cleaned = True
+        elif pc in flush:
+            require(guarded and not source, "CW90 input flush before guard or repeated")
+            source = pc
+        if pc in rotate:
+            require(source and not rotated and not cleaned, "CW90 rotation order")
+            rotated = True
+        if op == "ret":
+            if rotated and cleaned:
+                finished.add(source)
+            if rotated and not cleaned:
+                # A shared success predicate can branch to the -1 failure
+                # epilogue. It must never return a slot without the barrier.
+                prev = pc - 4
+                while prev in span and asm[prev].startswith(("ldp x", "add sp,")):
+                    prev -= 4
+                require(asm.get(prev) == "mov w0, #-1", "CW90 unflushed slot return")
+            continue
+        if op == "brk":
+            continue
+        require(op != "br", "CW90 unexpected indirect jump")
+        if op in ("b", "cbz", "cbnz", "tbz", "tbnz") or op.startswith("b."):
+            offset = int(text.partition(" -> ")[0].rsplit("#", 1)[1])
+            pending.append((pc + offset, guarded, source, rotated, cleaned))
+            if op == "b":
+                continue
+        pending.append((pc + 4, guarded, source, rotated, cleaned))
+    require(finished == set(flush) - set(clean), "CW90 incomplete rotate/clean paths")
 
 
 def verify(path, data):
@@ -257,8 +324,27 @@ def verify(path, data):
     print(f"PASS linked standalone Mach-O header guard {head:#x}, 64 KiB, "
           f"count+decline {reject:#x}, batch selection {select:#x}")
 
+    # Keep the CW90 path in the final kernel even after the board staging
+    # step, prelink and compiler optimizations. The host suite tests pixels.
+    literal(bounds[DISPLAY_START], "FydetabDisplay: cw90 logical=%ux%u physical=%ux%u\n")
+    copies = calls(DISPLAY_KICK, DISPLAY_COPY)
+    require(len(copies) == 1 and any(pc < copies[0] for pc in calls(DISPLAY_KICK, DISPLAY_WAIT))
+            and any(pc > copies[0] for pc in calls(DISPLAY_KICK, DISPLAY_FLIP)), "CW90 fence/copy/flip calls")
+    flush = calls(DISPLAY_COPY, "_flush_dcache64")
+    rotate = calls(DISPLAY_COPY, DISPLAY_ROTATE)
+    guards = calls(DISPLAY_COPY, "_fydetab_vop_scanout_available")
+    verify_rotation_order(bounds[DISPLAY_COPY], asm, guards, flush, rotate)
+    require(len(calls(DISPLAY_ROTATE, "_kernel_thread_start")) in (1, 3)
+            and sym[DISPLAY_WORKER] in references(bounds[DISPLAY_ROTATE]), "CW90 worker start")
+    for fn in (DISPLAY_WORKER, DISPLAY_ROTATE):
+        require(calls(fn, DISPLAY_BAND) and calls(fn, "_IOLockSleep") and calls(fn, "_IOLockWakeup"),
+                "CW90 worker join and band copy " + fn)
+    require(not any(re.search(r"\b[qdvshb]\d+\b", asm[pc]) for pc in bounds[DISPLAY_BAND]),
+            "CW90 band uses FP/SIMD")
+    print(f"PASS linked CW90: {copies[0]:#x}, slot guard, cache maintenance and full-frame rotation {rotate[0]:#x}")
+
     entry = "_native_legacy_display_late_probe"
-    literal(bounds[entry], "fydetab: macOS b19.8 halt-policy=after-drain\n")
+    literal(bounds[entry], "fydetab: macOS b19.14 halt-policy=after-drain\n")
     heartbeat = "__ZL22fydetabHeartbeatThreadPvi"
     getter = "_fydetab_vop_console_requested"
     view = literal(bounds[heartbeat], "[fydetab +%llus] view(console=%u blank=%u pm=%u/%u touch=%u mouse=%u)\n")
@@ -291,6 +377,7 @@ def verify(path, data):
     literal(bounds["_fydetab_pty_ready"], "fydetab: pty-data %s[%d]\n")
     literal(bounds[ETH_REQUEST], "fydetab: console-stage=%u\n")
     literal(bounds[ETH_REQUEST], "fydetab: menu-trace=%#x\n")
+    literal(bounds[ETH_REQUEST], "fydetab: widget-log=%#x\n")
     literal(bounds[ETH_REQUEST], "fydetab: widget-state=%#x\n")
     literal(bounds[ETH_REQUEST], "fydetab: widget-trace=%#x\n")
     print(f"PASS linked PTY payload read {probe:#x}, menu, widget and console stage reports")
@@ -300,7 +387,7 @@ def verify(path, data):
     rx_path = [transfer("_fydetab_eth_rx_frame", callee)
                for callee in ("_mbuf_allocpacket", "_mbuf_datastart", "_mbuf_setdata", "_mbuf_pkthdr_setlen")]
     require(rx_path == sorted(rx_path), "RX allocation and header order")
-    print(f"PASS linked b19.8 radio threads, H4 handoff {tty:#x}, station controls and en0 RX {rx_path[0]:#x}")
+    print(f"PASS linked b19.14 radio threads, H4 handoff {tty:#x}, station controls and en0 RX {rx_path[0]:#x}")
 
     # Never release a private page's descriptor before restoring its cache attributes.
     attr = transfer(BO_FREE, "_pmap_set_cache_attributes")

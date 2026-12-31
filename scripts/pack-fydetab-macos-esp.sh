@@ -104,6 +104,8 @@ recovery_args = base_args + " fydetab-wifi=0"
 gui_args = replace_arg(base_args, "cpumask", "255") + " fyde-ui=1 fydetab-wifi=5 fydetab-bt=1 vmm-hide=bluetoothd"
 live_log_args = replace_arg(gui_args, "fydetab-vc-keep", "1")
 live_log_args = replace_arg(live_log_args, "ca-mask-safe", "1")
+# Leave the normal GUI entry in native portrait as a no-write fallback.
+live_log_args = replace_arg(live_log_args, "fy-cw", "1")
 # The landscape menu is full. Keep diagnostic variants under entry 7.
 # UniXNU appends the selected confirm_args, so omit HID mode and cpumask from their base.
 diag_args = " ".join(
@@ -297,7 +299,9 @@ with open(kernel_macho, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_
     for tag in (b"fydetab: session-exec ", b"fydetab: session-exit ", b"fydetab: login-fatal ", b"fydetab: kobj grant ", b"fydetab: kobj deny "):
         if kernel.find(tag) < 0:
             raise SystemExit(f"FATAL [Gate 1]: missing diagnostic tag in kernel: {tag!r}")
-    for marker in (b"fydetab: macOS b19.8 halt-policy=after-drain", b"view(console=%u blank=%u pm=%u/%u touch=%u mouse=%u)",
+    for marker in (b"fydetab: macOS b19.14 halt-policy=after-drain",
+                   b"FydetabBrightness", b"FydetabBattery", b"FydetabHid: gestures=0x%x\n\0", b"clean=%llu helped=%u\n\0",
+                   b"FydetabDisplay: cw90 logical=", b"FydetabDisplay: cw90 slot=", b"FydetabDisplay: cw90 skip=", b"view(console=%u blank=%u pm=%u/%u touch=%u mouse=%u)",
                    b"fydetab: halt watchdog armed after drain (6s)",
                    b"fydetab: halt watchdog skipped busy=",
                    b"fydetab-bt: stages map_ms=", b"fydetab-bt: cu.BLTH opened count=",
@@ -307,7 +311,9 @@ with open(kernel_macho, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_
                    b"registered=%u off_ms=%u\n", b"late_ack=%u",
                    b"FydetabEthernet: bridge rx=", b"fydetab-wifi: TX flow offline state=",
                    b"fydetab: desktop state=", b"fydetab: menu-diag ",
-                   b"fydetab: widget-state=", b"PhotosReliveWidget\0", b"fydetab: widget-trace=", b"fydetab: menu-trace=", b"fydetab: console-stage=", b"fydetab: pty-data ",
+                   b"fydetab: widget-log=", b"fydetab: widget-state=", b"Weather\0", b",Weather,", b"WeatherWidget\0", b"PhotosReliveWidget\0",
+                   b"fydetab: weather-state=", b"ctrl_usb=%u ctrl_chord=%u ctrl_hid=%u ctrl_array=%u",
+                   b"fydetab-usb: kbd_boot=%u packet=%u desc_len=%u", b"fydetab: widget-trace=", b"fydetab: menu-trace=", b"fydetab: console-stage=", b"fydetab: pty-data ",
                    b"fydetab-bt: cu.BLTH ready", b"fydetab-bt: h4 tx#", b"mac-address-bluetooth0\0",
                    b"fydetab-wifi: FW booted", b"FydetabWifiScanList",
                    b"AP6275P carrier ", b"vmm-hide\0", b"FydetabDesktopStatus", b"Terminal\0", b"fydetab-wifi\0"):
@@ -336,7 +342,7 @@ if atotal != len(addon_raw):
 # Check the binaries being shipped. A menu with an unsupported FPK switch
 # would silently exercise the same code path for both comparison runs.
 fpk_markers = {
-    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal": (b"mali-panvk-fpk", b"PANVK_FPK", b"mali-login-metal", b"mali-icon-metal", b"rcpc2=off build=b19", b"mali-term-metal", b"fyde_slab_stats", b"vkslabs reuse=", b"vktls req=", b"vktarget hit=", b"FYDETAB_STOCK_SLABS", b"CA_DISABLE_GENERIC_SHADERS", b"CA_FORCE_GENERIC_SHADERS", b"CAGetDebugOption", b"specialized=%d/%d", b"ca-generic", b"vkactive", b"vktranslate", b"b17 private alias", b"skipped (not in clientProcess)", b"m2v: b17 skip predicted", b"device-OOM total=", b"pending_ms=", b"vkcache load=", b"CA_DISABLE_INLINE_SDFS", b"CA_DISABLE_BACKDROP_COMPUTE", b"CA_DISABLE_SDF_BLEND_OPTIMIZATIONS", b"ca-mask-safe", b"externFunctionNames", b"newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", b"slow vkpipe ms=", b"nc-tex#"),
+    "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/NativeMaliMetal": (b"mali-panvk-fpk", b"PANVK_FPK", b"mali-login-metal", b"mali-icon-metal", b"rcpc2=off build=b19", b"mali-term-metal", b"fyde_slab_stats", b"vkslabs reuse=", b"vktls req=", b"vktarget hit=", b"FYDETAB_STOCK_SLABS", b"CA_DISABLE_GENERIC_SHADERS", b"CA_FORCE_GENERIC_SHADERS", b"CAGetDebugOption", b"specialized=%d/%d", b"ca-generic", b"vkactive", b"vktranslate", b"b17 private alias", b"Weather\0", b"m2v: b17 skip predicted", b"device-OOM total=", b"pending_ms=", b"vkcache load=", b"CA_DISABLE_INLINE_SDFS", b"CA_DISABLE_BACKDROP_COMPUTE", b"CA_DISABLE_SDF_BLEND_OPTIMIZATIONS", b"ca-mask-safe", b"externFunctionNames", b"newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:", b"slow vkpipe ms=", b"nc-tex#"),
     "GPUBundles/NativeMaliMetal.bundle/Contents/MacOS/libvulkan_panfrost.dylib": (b"PANVK_FPK", b"bound\0", b"FYDETAB_TLS_KEEP_BIG\0", b"fyde_slab_stats", b"FYDETAB_STOCK_SLABS"),
 }
 from fydetab_desktop import MODES, validate as validate_desktop
@@ -496,7 +502,7 @@ def check_macos_xnu_entry(e: dict, expected_prefix: str, label: str) -> int:
         if eff >= 1000:
             raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} confirmed args len {eff} >= 1000")
         keys = [tok.split("=", 1)[0] for tok in eff_line.split()]
-        for dup_key in ("offline-hid-input", "cpumask", "fyde-ui", "fydetab-wifi", "fydetab-bt", "vmm-hide", "mali-stock-slabs", "mali-term-metal"):
+        for dup_key in ("fy-cw", "offline-hid-input", "cpumask", "fyde-ui", "fydetab-wifi", "fydetab-bt", "vmm-hide", "mali-stock-slabs", "mali-term-metal"):
             if keys.count(dup_key) > 1:
                 raise SystemExit(f"FATAL [Gate 4]: {label} entry {eid!r} duplicate {dup_key} in confirmed args")
         for m_cm in re.finditer(r"\bcpumask=(\S+)", eff_line):
@@ -549,6 +555,9 @@ for menu in (entries, dual_entries):
             if e.get("type") != "action" or e.get("action") != e["id"] or "args" in e or "confirm_args" in e:
                 raise SystemExit("FATAL [Gate 4]: malformed power action")
             continue
+        rotation = [v for v in e["args"].split() if v.partition("=")[0] in ("fy-cw", "fydetab-rot", "fydetab-mouse-rot")]
+        if rotation != (["fy-cw=1"] if e["id"] in ("macos-live-log", "macos-bound-log", "macos-login-log") else []):
+            raise SystemExit("FATAL [Gate 4]: wrong display rotation or input orientation")
         expected = ["ca-mask-safe=1"] if e["id"] in ("macos-live-log", "macos-bound-log", "macos-login-log") else []
         if [v for v in e["args"].split() if v.partition("=")[0] == "ca-mask-safe"] != expected:
             raise SystemExit("FATAL [Gate 4]: wrong QuartzCore compatibility profile")
