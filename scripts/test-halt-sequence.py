@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Exercise only the board halt decision. All I/O, threads and power are mocked."""
+"""Exercise board halt decisions and SPI2 ownership. All I/O, threads and power are mocked."""
 from pathlib import Path
 import ast
 import subprocess
@@ -72,6 +72,124 @@ int main(void) {
 """
 
 
+SPI_MOCK = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+static uint32_t regs[1024], *gSpi2 = regs, *gPwm3 = nullptr;
+static unsigned writes, pending, early, txDelay = 3;
+static bool holdRxBusy;
+static uint64_t us;
+static uint64_t nowUs() { return us; }
+static void IODelay(unsigned delay) {
+  us += delay;
+  if (pending && !--pending) regs[0x24 / 4] = 0x4c;
+}
+static uint32_t rd32(volatile uint32_t *base, uint32_t off) {
+  if (holdRxBusy && off == 0x800) regs[0x24 / 4] = 0x4d;
+  return base[off / 4];
+}
+static void wr32(volatile uint32_t *base, uint32_t off, uint32_t value) {
+  ++writes;
+  if (off == 0x400) {
+    // Queued but not busy yet. The transmit FIFO empties a little later.
+    pending = txDelay;
+    regs[0x24 / 4] = 0x48;
+  }
+  if (off == 8 && !value && pending) ++early;
+  base[off / 4] = value;
+}
+namespace {
+"""
+# Inject the same build-time hook into a minimal governor transfer. Interrupt it
+# after CS has been asserted, before the caller has released its normal lock.
+DVFS_MOCK = """
+static unsigned gLock;
+static uint32_t *gSpi = regs;
+static bool interrupt;
+static void IOLockLock(unsigned &lock) { assert(!lock++); }
+static void IOLockUnlock(unsigned &lock) { assert(--lock == 0); }
+static void wr(uint32_t *base, unsigned off, unsigned value) {
+  assert(gLock && off == kSpiSer);
+  base[off / 4] = value;
+}
+int rk806Transfer(bool write, uint8_t reg, uint8_t *value) {
+  IOLockLock(gLock);
+  wr(gSpi, kSpiSer, 1);
+  if (interrupt) assert(fydetab_rk806_raw_rw(write, reg, value) == -2);
+  wr(gSpi, kSpiSer, 0);
+  IOLockUnlock(gLock);
+  return 0;
+}
+"""
+SPI_TEST = r"""
+int main() {
+  // A stuck controller must not have the live transfer reprogrammed.
+  uint8_t value = 0x41;
+  // Simulate the old overlap between a governor transaction and raw shutdown.
+  assert(rk806Transfer(0, 0x5a, &value) == 0);
+  interrupt = true;
+  assert(rk806Transfer(0, 0x5a, &value) == 0);
+  assert(rk806Transfer(0, 0x5a, &value) == -1);
+  assert(!gLock && !writes && !us);
+  regs[kSpiSer / 4] = 1;
+  assert(fydetab_rk806_raw_rw(1, 0x72, &value) == -3 && !writes);
+  regs[kSpiSer / 4] = 0;
+  regs[kSpiStatus / 4] = 1;
+  assert(fydetab_rk806_raw_rw(1, 0x72, &value) == -3);
+  assert(writes == 0 && us <= 100005u);
+  regs[kSpiStatus / 4] = 0x4c;
+  assert(fydetab_rk806_raw_rw(1, 0x72, &value) == 0);
+  assert(!pending && !early);
+  assert(writes > 0 && regs[kSpiTxData / 4] == 0x41 && !regs[kSpiSer / 4]);
+  regs[kSpiRxLevel / 4] = 1;
+  regs[kSpiRxData / 4] = 0x80;
+  assert(fydetab_rk806_raw_rw(0, 0x5a, &value) == 0 && value == 0x80);
+  assert(!regs[kSpiEnable / 4] && !regs[kSpiSer / 4]);
+  assert(!fydetab_rk806_dvfs_begin());
+  // XNU uses the ID bytes to validate the PMIC. Do not publish a failed read.
+  holdRxBusy = true;
+  value = 0;
+  assert(fydetab_rk806_raw_rw(0, 0x5a, &value) == -5 && value == 0);
+  assert(!regs[kSpiEnable / 4] && !regs[kSpiSer / 4]);
+  holdRxBusy = false;
+  regs[kSpiStatus / 4] = 0x4c;
+  regs[kSpiRxLevel / 4] = 0;
+  assert(fydetab_rk806_raw_rw(0, 0x5a, &value) < 0);
+  assert(!regs[kSpiEnable / 4] && !regs[kSpiSer / 4]);
+  regs[kSpiRxLevel / 4] = 1;
+  assert(fydetab_rk806_raw_rw(0, 0x5b, &value) == 0);
+  txDelay = 200000;
+  assert(fydetab_rk806_raw_rw(1, 0x72, &value) == -4);
+  assert(!regs[kSpiEnable / 4] && !regs[kSpiSer / 4]);
+  puts("PASS SPI2 halt handoff, busy rejection, TX drain, RX timeout and recovery");
+}
+"""
+
+def verify_spi(td):
+    build = (ROOT/"scripts/build-fydetab-peripherals.py").read_text()
+    hook = next(n for n in ast.parse(build).body if isinstance(n, ast.FunctionDef) and n.name == "gate_rk806")
+    namespace = {}
+    exec(ast.get_source_segment(build, hook), namespace)
+    gate = namespace["gate_rk806"]
+    # Reject upstream drift that could bypass the handoff or leak ownership.
+    for bad in (DVFS_MOCK.replace("IOLockLock(gLock);", ""),
+                DVFS_MOCK.replace("IOLockUnlock(gLock);", "return -1; IOLockUnlock(gLock);")):
+        try:
+            gate(bad)
+        except ValueError:
+            continue
+        raise AssertionError("unsafe SPI2 transfer was accepted")
+    src = (ROOT/"package/FydetabPower/FydetabPower.cpp").read_text()
+    block = src[src.index("// ---- Shutdown/panic"):src.index('extern "C" void fydetab_pmic_pwrctrl1_high')]
+    file, binary = Path(td)/"spitest.cpp", Path(td)/"spitest"
+    file.write_text(SPI_MOCK+block+gate(DVFS_MOCK)+SPI_TEST)
+    subprocess.run(["c++", "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    file, "-o", binary], check=True)
+    subprocess.run([binary], check=True)
+
+
 def verify_order(code):
     proc = code.split("\nreboot_kernel(int howto, char *message)\n",1)[1].split("\n}\n",1)[0]
     # Test both unmount passes and the final reboot ownership check.
@@ -91,8 +209,8 @@ def verify_order(code):
 def main():
     pack = (ROOT/"scripts/pack-fydetab-macos-esp.sh").read_text()
     markers = ast.literal_eval("(" + pack.split("for marker in (",1)[1].split("):\n        if kernel.find(marker)",1)[0] + ")")
-    assert {b"fydetab: widget-state=", b"PhotosReliveWidget\0", b"fydetab: desktop state=", b"fydetab-bt: cu.BLTH ready",
-            b"fydetab: macOS b19.8 halt-policy=after-drain", b"view(console=%u blank=%u pm=%u/%u touch=%u mouse=%u)",
+    assert {b"fydetab: widget-log=", b"fydetab: widget-state=", b"Weather\0", b",Weather,", b"WeatherWidget\0", b"PhotosReliveWidget\0", b"fydetab: weather-state=", b"ctrl_usb=%u ctrl_chord=%u ctrl_hid=%u ctrl_array=%u", b"fydetab: desktop state=", b"fydetab-bt: cu.BLTH ready",
+            b"fydetab: macOS b19.14 halt-policy=after-drain", b"view(console=%u blank=%u pm=%u/%u touch=%u mouse=%u)",
             b"fydetab-bt: HYM8563 CLKOUT %s\n", b"32768-inherited\0", b"32768-enabled\0",
             b"other-rate-preserved\0", b"read-failed\0", b"write-failed\0",
             b"readback-failed\0", b"readback-mismatch\0",
@@ -122,6 +240,7 @@ def main():
             raise AssertionError("an early power timer was accepted")
         print("PASS applied XNU shutdown order, early power timer rejected")
     with tempfile.TemporaryDirectory(prefix="fyde-halt-") as td:
+        verify_spi(td)
         file=Path(td)/"halt.c"
         file.write_text(PRE+helper+"\n"+POST)
         binary=Path(td)/"halt"

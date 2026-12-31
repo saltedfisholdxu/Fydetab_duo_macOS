@@ -28,6 +28,8 @@
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
 extern "C" void thread_set_thread_name(thread_t thread, const char *name);
+extern "C" IOService *fydetab_brightness_controller(void) __attribute__((weak_import));
+extern "C" volatile int fydetab_halting_system __attribute__((weak_import));
 extern "C" void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(uint64_t seconds)) __attribute__((weak_import));
 
 // Strong touch-screen seqlock symbols consumed by NativeHidInput (overriding weak stubs in FydetabHidProbe.cpp).
@@ -1310,10 +1312,28 @@ constexpr uint32_t kSpiCtrl0Base = (1u << 0) | (1u << 10) | (1u << 11) | (1u << 
 constexpr uint32_t kSpiXferTx = 1u << 18, kSpiXferRx = 2u << 18;
 constexpr unsigned kSpiFifo = 64;
 
-bool spi2WaitIdle() {
+// The governor's IOLock serializes normal SPI2 use but cannot be taken from
+// the final halt/panic path. Close admission on the first raw request. An
+// in-flight transfer may finish, including CS release, but cannot re-enter.
+unsigned gSpi2State;
+constexpr unsigned kSpiOwned = 1u, kSpiHalting = 2u;
+static_assert(__atomic_always_lock_free(sizeof(gSpi2State), nullptr), "halt must not take locks");
+
+bool spi2Claim(unsigned base) {
+  return __atomic_compare_exchange_n(&gSpi2State, &base, base | kSpiOwned, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+void spi2Release() {
+  __atomic_fetch_and(&gSpi2State, ~kSpiOwned, __ATOMIC_RELEASE);
+}
+
+bool spi2WaitIdle(bool drainTx = false) {
   if (!gSpi2) return false;
   const uint64_t began = nowUs();
-  while (rd32(gSpi2, kSpiStatus) & 1u) {
+  // RK3588.h SPI_SR_BSF and SPI_SR_TFE. A queued TX byte can precede BUSY.
+  const uint32_t empty = drainTx ? (1u << 2) : 0u;
+  while ((rd32(gSpi2, kSpiStatus) & (empty | 1u)) != empty) {
     if (nowUs() - began > 100000ull) return false;
     IODelay(1);
   }
@@ -1340,16 +1360,18 @@ extern "C" void fydetab_backlight_off(void) {
   wr32(gPwm3, 0x28, 0u);
 }
 
-extern "C" int fydetab_rk806_raw_rw(int write, uint8_t reg, uint8_t *value) {
-  if (!gSpi2 || !value) return -1;
-  (void)spi2WaitIdle();
+extern "C" bool fydetab_rk806_dvfs_begin(void) { return spi2Claim(0); }
+extern "C" void fydetab_rk806_dvfs_end(void) { spi2Release(); }
+
+static int spi2HaltTransfer(int write, uint8_t reg, uint8_t *value) {
+  if (!spi2WaitIdle() || (rd32(gSpi2, kSpiSer) & 1u)) return -3;
   int result = 0;
   const uint8_t header[4] = {static_cast<uint8_t>(write ? 0x80u : 0x00u), reg, 0x00u, write ? *value : static_cast<uint8_t>(0)};
   wr32(gSpi2, kSpiSer, rd32(gSpi2, kSpiSer) | 1u);
   spi2Config(kSpiXferTx);
   wr32(gSpi2, kSpiEnable, 1);
   for (unsigned i = 0; i < (write ? 4u : 3u); ++i) wr32(gSpi2, kSpiTxData, header[i]);
-  if (!spi2WaitIdle()) result = -1;
+  if (!spi2WaitIdle(true)) result = -4;
   wr32(gSpi2, kSpiEnable, 0);
   if (!write && !result) {
     spi2Config(kSpiXferRx);
@@ -1360,11 +1382,22 @@ extern "C" int fydetab_rk806_raw_rw(int write, uint8_t reg, uint8_t *value) {
       if (nowUs() - began > 100000ull) { result = -1; break; }
       IODelay(1);
     }
-    if (!result) *value = static_cast<uint8_t>(rd32(gSpi2, kSpiRxData));
-    if (!spi2WaitIdle()) result = -1;
+    const uint8_t rx = result ? 0 : static_cast<uint8_t>(rd32(gSpi2, kSpiRxData));
+    if (!spi2WaitIdle() && !result) result = -5;
+    if (!result) *value = rx;
     wr32(gSpi2, kSpiEnable, 0);
   }
   wr32(gSpi2, kSpiSer, rd32(gSpi2, kSpiSer) & ~1u);
+  return result;
+}
+
+extern "C" int fydetab_rk806_raw_rw(int write, uint8_t reg, uint8_t *value) {
+  if (!gSpi2 || !value) return -1;
+  __atomic_fetch_or(&gSpi2State, kSpiHalting, __ATOMIC_ACQ_REL);
+  // Never spin on another CPU during shutdown. Subsequent probes can retry.
+  if (!spi2Claim(kSpiHalting)) return -2;
+  const int result = spi2HaltTransfer(write, reg, value);
+  spi2Release();
   return result;
 }
 
@@ -1484,6 +1517,85 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *ct
   gButtonsSink = sink;
 }
 
+// ---- Manual PWM14 brightness, only for an already lit Fydetab panel ----
+namespace {
+constexpr uint32_t kPanelPeriod = 600;   // 24 MHz / 40 kHz
+constexpr uint32_t kPanelControl = 0x0b; // UEFI continuous, positive duty, enabled
+constexpr uint32_t kPanelFloor = (kPanelPeriod * 18 + 127) / 255;
+constexpr uint32_t kPanelSpan = kPanelPeriod - kPanelFloor;
+constexpr const char *kBrightnessKey = "FydetabBrightness";
+unsigned gBrightnessReady, gBrightnessBusy;
+
+// Same 1..1024 positive-level curve as iPadOS BacklightCurve.h, specialized
+// for the verified 600-tick period. The manual control accepts only 10..100%.
+constexpr uint32_t panelDuty(unsigned percent) {
+  const unsigned level = (percent * 1024 + 50) / 100;
+  return kPanelFloor + ((level - 1) * kPanelSpan + 511) / 1023;
+}
+
+bool brightnessHalting() {
+  // Read only. A build without the XNU shutdown guard cannot adjust PWM.
+  return !&fydetab_halting_system || fydetab_halting_system ||
+         (__atomic_load_n(&gSpi2State, __ATOMIC_ACQUIRE) & kSpiHalting);
+}
+
+unsigned readBrightness(uint32_t &duty) {
+  if (!gPwm3 || brightnessHalting() || rd32(gPwm3, 0x2c) != kPanelControl ||
+      rd32(gPwm3, 0x24) != kPanelPeriod) return 0;
+  duty = rd32(gPwm3, 0x28);
+  if (duty < panelDuty(10) || duty > kPanelPeriod || brightnessHalting()) return 0;
+  const unsigned level = 1 + ((duty - kPanelFloor) * 1023 + kPanelSpan / 2) / kPanelSpan;
+  return (level * 100 + 512) / 1024;
+}
+
+bool publishBrightness(IOService *controller, unsigned percent) {
+  return controller->setProperty(kBrightnessKey, static_cast<unsigned long long>(percent), 32);
+}
+
+unsigned brightnessStart(IOService *controller) {
+  // The controller is published before the power probe. Until this snapshot
+  // is complete an early request cannot access the newly mapped registers.
+  if (!controller) return 0;
+  uint32_t duty = 0;
+  const unsigned percent = readBrightness(duty);
+  if (!percent || !publishBrightness(controller, percent)) return 0;
+  if (brightnessHalting()) {
+    controller->removeProperty(kBrightnessKey);
+    return 0;
+  }
+  __atomic_store_n(&gBrightnessReady, 1u, __ATOMIC_RELEASE);
+  return percent;
+}
+
+IOReturn applyBrightness(IOService *controller, unsigned percent) {
+  uint32_t duty = 0;
+  if (!readBrightness(duty)) return kIOReturnNotReady;
+  const uint32_t target = panelDuty(percent);
+  if (target != duty) {
+    // Only DUTY_LPR can change. No CTRL / CONLOCK writes: a racing
+    // shutdown must remain free to disable PWM and cannot be undone here.
+    if (rd32(gPwm3, 0x2c) != kPanelControl || brightnessHalting()) return kIOReturnNotReady;
+    wr32(gPwm3, 0x28, target);
+    IODelay(25); // allow one complete PWM period before readback
+  }
+  const unsigned actual = readBrightness(duty);
+  if (actual != percent || duty != target) return kIOReturnError;
+  if (!publishBrightness(controller, actual)) return kIOReturnNoMemory;
+  return brightnessHalting() ? kIOReturnNotReady : kIOReturnSuccess;
+}
+}  // namespace
+
+extern "C" IOReturn fydetab_brightness_set(IOService *controller, unsigned percent) {
+  if (!controller || percent < 10 || percent > 100) return kIOReturnBadArgument;
+  if (!__atomic_load_n(&gBrightnessReady, __ATOMIC_ACQUIRE) || brightnessHalting())
+    return kIOReturnNotReady;
+  if (__atomic_exchange_n(&gBrightnessBusy, 1u, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
+  const IOReturn result = applyBrightness(controller, percent);
+  if (result != kIOReturnSuccess) controller->removeProperty(kBrightnessKey);
+  __atomic_store_n(&gBrightnessBusy, 0u, __ATOMIC_RELEASE);
+  return result;
+}
+
 extern "C" void fydetab_rtc_early_init(void) {
   if (gRtcRegistered) return;
   unsigned enabled = 1;
@@ -1527,6 +1639,10 @@ extern "C" void fydetab_power_start(void) {
   unsigned powerOn = 1;
   PE_parse_boot_argn("fydetab-power", &powerOn, sizeof(powerOn));
   if (powerOn) {
+    if (&fydetab_brightness_controller) {
+      const unsigned percent = brightnessStart(fydetab_brightness_controller());
+      printf("fydetab-power: brightness=%u%%\n", percent);
+    }
     thread_t t = nullptr;
     if (kernel_thread_start(batteryThread, nullptr, &t) == KERN_SUCCESS && t) thread_deallocate(t);
   }

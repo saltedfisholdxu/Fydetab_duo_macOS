@@ -236,6 +236,18 @@ void native_legacy_client_observed(IOReturn status, IOUserClient *client) {
           static_cast<unsigned>(native_legacy_client_calls), native_legacy_client_pid, static_cast<unsigned>(status),
           client ? native_legacy_client_class : "(null)");
 }
+// In folio mode the presenter already rotates the pixels. Keep both
+// the nub and /chosen neutral to prevent a second OS transform.
+static uint32_t folioDisplayRotation() {
+    unsigned cw = 0;
+    if (PE_parse_boot_argn("fy-cw", &cw, sizeof(cw)) && cw == 1) return 0;
+    unsigned degrees = 0;
+    if (PE_parse_boot_argn("fydetab-rot", &degrees, sizeof(degrees))) {
+        return degrees == 90 || degrees == 180 || degrees == 270 ? degrees : 0;
+    }
+    return 0;
+}
+
 bool native_legacy_gop_mapping_observed(IOService *object, IOMemoryMap *mapping, uint32_t width, uint32_t height) {
     if (reinterpret_cast<uintptr_t>(object) != native_legacy_object) panic("NativeLegacyDisplay: wrong mapping owner");
     native_legacy_gop_map = reinterpret_cast<uintptr_t>(mapping);
@@ -255,11 +267,7 @@ bool native_legacy_gop_mapping_observed(IOService *object, IOMemoryMap *mapping,
     if (enabled < 1 || enabled > 3 || phase != 4 || unitScaleChosen || PE_current_console(&video) ||
         video.v_width != width || video.v_height != height || video.v_rotate ||
         mapping->getPhysicalAddress() != video.v_baseAddr) return false;
-    uint32_t desiredRotation = 0u;
-    unsigned rotArg = 0;
-    if (PE_parse_boot_argn("fydetab-rot", &rotArg, sizeof(rotArg))) {
-        desiredRotation = (rotArg == 0u || rotArg == 90u || rotArg == 180u || rotArg == 270u) ? rotArg : 0u;
-    }
+    const uint32_t desiredRotation = folioDisplayRotation();
     unitScaleChosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (!unitScaleChosen || !publishOrMatchWord(unitScaleChosen, "display-scale", enabled, unitScaleAdded) ||
         !publishOrMatchWord(unitScaleChosen, "display-rotation", desiredRotation, unitRotationAdded)) {
@@ -404,7 +412,7 @@ void native_legacy_display_late_probe(void) {
     pipa_swpac_probe();
     fydetab_source_storage_probe();
 
-    printf("fydetab: macOS b19.8 halt-policy=after-drain\n");
+    printf("fydetab: macOS b19.14 halt-policy=after-drain\n");
     unsigned eth = 1;
     PE_parse_boot_argn("fydetab-eth", &eth, sizeof(eth));
     if (eth) fydetab_ethernet_probe();
@@ -454,11 +462,7 @@ void native_legacy_display_late_probe(void) {
                 nub->setProperty("dot-pitch", pitch);
                 pitch->release();
             }
-            uint32_t nubRot = 0u;
-            unsigned rotArg = 0;
-            if (PE_parse_boot_argn("fydetab-rot", &rotArg, sizeof(rotArg))) {
-                nubRot = (rotArg == 0u || rotArg == 90u || rotArg == 180u || rotArg == 270u) ? rotArg : 0u;
-            }
+            const uint32_t nubRot = folioDisplayRotation();
             if (OSData *rotData = OSData::withBytes(&nubRot, sizeof(nubRot))) {
                 nub->setProperty("display-rotation", rotData);
                 rotData->release();

@@ -26,6 +26,7 @@ def main(tmp):
     assert "kWifiJoin" not in w and "dumpFwConsole" not in w and "%.*s" not in w
     assert "fydetab_wifi_tx_mbuf" not in e and "fydetab_wifi_start();" in e
     assert "kInputOptionQueuePacket" not in e
+    assert 'extern "C" void fydetab_hid_screen_aspect(unsigned) __attribute__((weak_import));' in e
     assert "readpassphrase(" in (WIFI / "tools/fydetab-wifi.c").read_text()
     assert "NSSecureTextField" in (WIFI / "tools/WifiPanel.m").read_text()
     blob = gen["nvram_blob"](b" #ignored\n a=b # trailing\nx=y\n")

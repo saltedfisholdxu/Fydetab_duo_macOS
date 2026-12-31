@@ -249,6 +249,19 @@ void FydetabEthernetController::updateLink(bool up) {
           static_cast<unsigned>(__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE)));
 }
 
+// USB is optional on diagnostic builds. This call only arms a fixed,
+// non-renewable window of aggregate Control delivery checks.
+extern "C" void fydetab_kbd_session(int) __attribute__((weak_import));
+static void beginKeyboardCheck() {
+    if (&fydetab_kbd_session) fydetab_kbd_session(1);
+}
+
+extern "C" void fydetab_hid_screen_aspect(unsigned) __attribute__((weak_import));
+extern "C" IOReturn fydetab_brightness_set(IOService *, unsigned) __attribute__((weak_import));
+
+// The board probe starts this retained singleton synchronously before power.
+extern "C" IOService *fydetab_brightness_controller(void) { return gEthCtrl; }
+
 IOReturn FydetabEthernetController::setProperties(OSObject *properties) {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     if (!dict || dict->getCount() != 1) return kIOReturnBadArgument;
@@ -259,12 +272,19 @@ IOReturn FydetabEthernetController::setProperties(OSObject *properties) {
             IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeConsoleSession) == kIOReturnSuccess))
         return kIOReturnNotPrivileged;
 
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabBrightness"))) {
+        const uint64_t percent = n->unsigned64BitValue();
+        if (n->numberOfBits() != 32 || percent < 10 || percent > 100) return kIOReturnBadArgument;
+        if (!&fydetab_brightness_set) return kIOReturnNotReady;
+        return fydetab_brightness_set(this, static_cast<unsigned>(percent));
+    }
     if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabDesktopStatus"))) {
         if (n->numberOfBits() != 32 || n->unsigned64BitValue() > 0xffffu) return kIOReturnBadArgument;
         static unsigned reports;
         unsigned seen = __atomic_load_n(&reports, __ATOMIC_RELAXED);
         while (seen < 16) {
             if (__atomic_compare_exchange_n(&reports, &seen, seen + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                if (n->unsigned32BitValue() & (1u << 12)) beginKeyboardCheck(); // FyTerminalRequested
                 printf("fydetab: desktop state=%#x\n", n->unsigned32BitValue());
                 break;
             }
@@ -299,8 +319,10 @@ IOReturn FydetabEthernetController::setProperties(OSObject *properties) {
         static unsigned reported;
         const unsigned stage = n->unsigned32BitValue();
         const unsigned bit = 1u << stage;
-        if (!(__atomic_fetch_or(&reported, bit, __ATOMIC_RELAXED) & bit))
+        if (!(__atomic_fetch_or(&reported, bit, __ATOMIC_RELAXED) & bit)) {
+            if (stage == 0) beginKeyboardCheck(); // FyConsoleRequest
             printf("fydetab: console-stage=%u\n", stage);
+        }
         return kIOReturnSuccess;
     }
     // Only fixed flags for the three system widgets. Never accept text,
@@ -315,6 +337,43 @@ IOReturn FydetabEthernetController::setProperties(OSObject *properties) {
                 break;
             }
         }
+        return kIOReturnSuccess;
+    }
+    // Accept only the current screen aspect from the privileged desktop session.
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabScreenAspect"))) {
+        const uint64_t value = n->unsigned64BitValue();
+        if (n->numberOfBits() != 32 || (value != 1 && value != 2)) return kIOReturnBadArgument;
+        if (!&fydetab_hid_screen_aspect) return kIOReturnNotReady;
+        static unsigned reports;
+        unsigned seen = __atomic_load_n(&reports, __ATOMIC_RELAXED);
+        while (seen < 8) {
+            if (__atomic_compare_exchange_n(&reports, &seen, seen + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                const unsigned aspect = static_cast<unsigned>(value);
+                fydetab_hid_screen_aspect(aspect);
+                printf("fydetab: screen-aspect=%u\n", aspect);
+                return kIOReturnSuccess;
+            }
+        }
+        return kIOReturnBusy;
+    }
+    // One fixed snapshot of the explicitly requested Weather application.
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabWeatherState"))) {
+        if (n->numberOfBits() != 32 || n->unsigned64BitValue() >= 64) return kIOReturnBadArgument;
+        static unsigned reported;
+        if (!__atomic_exchange_n(&reported, 1u, __ATOMIC_RELAXED))
+            printf("fydetab: weather-state=%#x\n", n->unsigned32BitValue());
+        return kIOReturnSuccess;
+    }
+    // Upper bits select one independent snapshot per source (automatic,
+    // Weather, Calendar). The low 15 bits encode query status and classes.
+    if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("FydetabWidgetLog"))) {
+        if (n->numberOfBits() != 32 || n->unsigned64BitValue() >= 0x18000u ||
+            !(n->unsigned32BitValue() & 0x7000u)) return kIOReturnBadArgument;
+        static unsigned reported;
+        const unsigned value = n->unsigned32BitValue();
+        const unsigned bit = 1u << (value >> 15);
+        if (!(__atomic_fetch_or(&reported, bit, __ATOMIC_RELAXED) & bit))
+            printf("fydetab: widget-log=%#x\n", value);
         return kIOReturnSuccess;
     }
     // Independent 15-bit metadata probe. No paths, contents or user identifiers.

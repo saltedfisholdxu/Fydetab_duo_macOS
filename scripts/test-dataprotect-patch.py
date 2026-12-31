@@ -22,7 +22,7 @@ EXPECTED_LABELS = (
     "WallpaperAerialsExtension", "WallpaperImageExtension",
     "bluetoothd", "BlueTool", "configd",
     "chronod", "CalendarWidgetExtension", "WorldClockWidget",
-    "WeatherWidget", "PhotosReliveWidget", "calaccessd", "containermanagerd", "linkd",
+    "Weather", "WeatherWidget", "PhotosReliveWidget", "calaccessd", "containermanagerd", "linkd",
 )
 
 
@@ -591,7 +591,7 @@ int main(void) {{
             "WallpaperAerialsExtension", "WallpaperImageExtension",
             "bluetoothd", "BlueTool", "configd",
             "chronod", "CalendarWidgetExtension", "WorldClockWidget",
-            "WeatherWidget", "PhotosReliveWidget", "calaccessd", "containermanagerd", "linkd",
+            "Weather", "WeatherWidget", "PhotosReliveWidget", "calaccessd", "containermanagerd", "linkd",
         }};
         struct proc p;
         for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {{
@@ -602,7 +602,7 @@ int main(void) {{
         }}
         static const char *const rejected[] = {{
             "", "chrono", "chronod2", "CalendarWidget", "CalendarWidgetExtension2",
-            "WorldClockWidgetX", "WeatherWidgets", "PhotosReliveWidget2", "PhotosRelive", "calaccess", "containermanager", "linkd1",
+            "WorldClockWidgetX", "WeatherHelper", "WeatherWidgets", "PhotosReliveWidget2", "PhotosRelive", "calaccess", "containermanager", "linkd1",
             "12345678901234567890123456789012",
         }};
         for (unsigned i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {{

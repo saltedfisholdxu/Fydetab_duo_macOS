@@ -32,7 +32,7 @@
 +		"WallpaperAerialsExtension", "WallpaperImageExtension",
 +		"bluetoothd", "BlueTool", "configd",
 +		"chronod", "CalendarWidgetExtension", "WorldClockWidget",
-+		"WeatherWidget", "PhotosReliveWidget", "calaccessd", "containermanagerd", "linkd",
++		"Weather", "WeatherWidget", "PhotosReliveWidget", "calaccessd", "containermanagerd", "linkd",
 +	};
 +
 +	for (unsigned i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {

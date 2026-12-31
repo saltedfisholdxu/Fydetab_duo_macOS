@@ -104,6 +104,23 @@ build_cxx_bundle(
 aud_dir = DEVICE / 'package/FydetabAudio'
 build_cxx_bundle('fydetab-audio', 'libFydetabAudio.a', [aud_dir / 'FydetabAudio.cpp'], [aud_dir])
 
+def gate_rk806(src: str) -> str:
+    """Bracket only the shared driver's SPI2 critical section in the macOS build."""
+    signature = 'int rk806Transfer(bool write, uint8_t reg, uint8_t *value) {'
+    lock, unlock = '  IOLockLock(gLock);', '  IOLockUnlock(gLock);'
+    if src.count(signature) != 1:
+        raise ValueError('unexpected RK806 transfer signature')
+    head, body = src.split(signature)
+    body, end, tail = body.partition('\n}')
+    if (not end or body.count(lock) != 1 or body.count(unlock) != 1 or
+            not body.index(lock) < body.index('wr(gSpi, kSpiSer,') < body.rindex('wr(gSpi, kSpiSer,') < body.index(unlock)
+            or 'return' in body.split(lock)[1].split(unlock)[0]):
+        raise ValueError('unexpected RK806 transfer locking or CS lifetime')
+    body = body.replace(lock, lock + '\n  if (!fydetab_rk806_dvfs_begin()) { IOLockUnlock(gLock); return -1; }')
+    body = body.replace(unlock, '  fydetab_rk806_dvfs_end();\n' + unlock)
+    return head + signature + body + end + tail
+
+
 # 5. Rk3588Dvfs (shared RK3588 SoC driver + Fydetab Duo rail table)
 dvfs_src_dir = next(
     (p for p in (
@@ -114,7 +131,13 @@ dvfs_src_dir = next(
 )
 if dvfs_src_dir is None:
     sys.exit('build-fydetab-peripherals: missing Rk3588Dvfs sources')
-dvfs_sources = sorted(dvfs_src_dir.glob('*.cpp')) + [DEVICE / 'package/Rk3588DvfsBoard.cpp']
+pmic = ROOT / 'build/rk3588-dvfs/Rk3588Pmic.cpp'
+pmic.parent.mkdir(parents=True, exist_ok=True)
+pmic.write_text('extern "C" bool fydetab_rk806_dvfs_begin(void);\n'
+                'extern "C" void fydetab_rk806_dvfs_end(void);\n' +
+                gate_rk806((dvfs_src_dir / pmic.name).read_text()))
+dvfs_sources = [pmic if src.name == pmic.name else src for src in sorted(dvfs_src_dir.glob('*.cpp'))]
+dvfs_sources.append(DEVICE / 'package/Rk3588DvfsBoard.cpp')
 build_cxx_bundle('rk3588-dvfs', 'libRk3588Dvfs.a', dvfs_sources, [dvfs_src_dir, DEVICE / 'package'])
 
 # 6. FydetabMali (Mali-G610 CSF kernel driver + build-time mali_csffw.inc generation)

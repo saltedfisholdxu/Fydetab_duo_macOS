@@ -3,6 +3,7 @@
 #include "FydetabWifiControl.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 #include <cerrno>
 #include <initializer_list>
@@ -87,13 +88,18 @@ struct OSData : OSObject {
 struct OSDictionary : OSObject {
     unsigned count = 1;
     OSNumber *desktop = nullptr;
-    OSNumber *menuDiag = nullptr, *menuTrace = nullptr, *console = nullptr, *widget = nullptr, *widgetState = nullptr;
+    OSNumber *menuDiag = nullptr, *menuTrace = nullptr, *console = nullptr, *widget = nullptr, *widgetState = nullptr, *widgetLog = nullptr, *weather = nullptr;
+    OSObject *screen = nullptr, *brightness = nullptr;
     OSData *data = nullptr;
     unsigned getCount() { return count; }
     OSObject *getObject(const char *key) {
         if (!strcmp(key, FY_WIFI_COMMAND)) return data;
         if (!strcmp(key, "FydetabDesktopStatus")) return desktop;
         if (!strcmp(key, "FydetabMenuDiag")) return menuDiag;
+        if (!strcmp(key, "FydetabWeatherState")) return weather;
+        if (!strcmp(key, "FydetabScreenAspect")) return screen;
+        if (!strcmp(key, "FydetabBrightness")) return brightness;
+        if (!strcmp(key, "FydetabWidgetLog")) return widgetLog;
         if (!strcmp(key, "FydetabWidgetState")) return widgetState;
         if (!strcmp(key, "FydetabWidgetTrace")) return widget;
         if (!strcmp(key, "FydetabMenuTrace")) return menuTrace;
@@ -107,14 +113,32 @@ struct FydetabEthernetController {
     UInt32 outputPacket(__mbuf *, void *);
     IOReturn setProperties(OSObject *);
 };
-static unsigned rx, notifications, menuDiagNotes, traces, stages, widgets, states;
+static unsigned sessions, weatherStates;
+static void beginKeyboardCheck() { ++sessions; }
+static unsigned rx, notifications, menuDiagNotes, traces, stages, widgets, states, widgetLogs;
 static void deliver(const uint8_t *frame, size_t length) {
     assert(frame && length == 60 && !gLock->held);
     ++rx;
 }
+static unsigned aspectCalls, aspectNotes, lastAspect;
+static void captureAspect(unsigned aspect) {
+    assert(aspect == 1 || aspect == 2);
+    lastAspect = aspect;
+    ++aspectCalls;
+}
+static void (*aspectSink)(unsigned) = captureAspect;
 static int record(const char *fmt, ...) {
+    if (!strcmp(fmt, "fydetab: screen-aspect=%u\n")) {
+        va_list args;
+        va_start(args, fmt);
+        assert(va_arg(args, unsigned) == lastAspect);
+        va_end(args);
+        ++aspectNotes;
+    }
     if (strstr(fmt, "desktop state=")) ++notifications;
     if (strstr(fmt, "menu-diag ")) ++menuDiagNotes;
+    if (strstr(fmt, "weather-state=")) ++weatherStates;
+    if (strstr(fmt, "widget-log=")) ++widgetLogs;
     if (strstr(fmt, "widget-state=")) ++states;
     if (strstr(fmt, "widget-trace=")) ++widgets;
     if (strstr(fmt, "menu-trace=")) ++traces;
@@ -122,7 +146,21 @@ static int record(const char *fmt, ...) {
     return 0;
 }
 #define printf record
+// The optional HID symbol can be absent in a diagnostic build.
+#define fydetab_hid_screen_aspect (*aspectSink)
+static FydetabEthernetController *brightnessTarget;
+static unsigned brightnessWrites;
+static IOReturn brightnessResult;
+static IOReturn captureBrightness(FydetabEthernetController *ctrl, unsigned percent) {
+    assert(ctrl==brightnessTarget && percent==10+brightnessWrites);
+    ++brightnessWrites;
+    return brightnessResult;
+}
+static auto brightnessSink = captureBrightness;
+#define fydetab_brightness_set (*brightnessSink)
 #include "station.inc"
+#undef fydetab_brightness_set
+#undef fydetab_hid_screen_aspect
 #undef printf
 
 static bool completeInline, scanFails;
@@ -241,7 +279,103 @@ static void testLinkEvents() {
     puts("PASS AP6275P boot-64 order, delayed carrier, link loss, scan generation and inline completion");
 }
 
+static void testScreenAspect() {
+    FydetabEthernetController eth, other;
+    OSDictionary d;
+    OSNumber n;
+    d.screen = &n;
+    n.value = 1;
+    for (unsigned mask = 0; mask < 3; ++mask) {
+        privileges[1] = mask & 1;
+        privileges[2] = mask & 2;
+        assert(eth.setProperties(&d) == kIOReturnNotPrivileged);
+    }
+    privileges[1] = privileges[2] = true;
+    d.count = 2;
+    assert(eth.setProperties(&d) == kIOReturnBadArgument);
+    d.count = 1;
+    OSData notNumber;
+    d.screen = &notNumber;
+    assert(eth.setProperties(&d) == kIOReturnBadArgument);
+    d.screen = &n;
+    for (unsigned bits : {8u, 16u, 64u}) {
+        n.bits = bits;
+        assert(eth.setProperties(&d) == kIOReturnBadArgument);
+    }
+    n.bits = 32;
+    for (uint64_t value : {0ull, 3ull, 0xffffffffull, 0x100000001ull}) {
+        n.value = value;
+        assert(eth.setProperties(&d) == kIOReturnBadArgument);
+    }
+    n.value = 2;
+    aspectSink = nullptr;
+    assert(eth.setProperties(&d) == kIOReturnNotReady);
+    aspectSink = captureAspect;
+    assert(!aspectCalls && !aspectNotes);
+    for (unsigned i = 0; i < 8; ++i) {
+        privileges[0] = i & 1;
+        privileges[1] = privileges[2] = !privileges[0];
+        n.value = 1 + i % 2;
+        assert(eth.setProperties(&d) == kIOReturnSuccess);
+        assert(lastAspect == n.value && aspectCalls == i + 1 && aspectNotes == i + 1);
+    }
+    n.value = 1;
+    assert(other.setProperties(&d) == kIOReturnBusy);
+    assert(eth.setProperties(&d) == kIOReturnBusy);
+    assert(aspectCalls == 8 && aspectNotes == 8 && lastAspect == 2);
+    assert(!sessions && !weatherStates && !gReqConnect && !gReqDisconnect && !gReqScan);
+    privileges[0] = privileges[1] = privileges[2] = false;
+    puts("PASS screen aspect permissions, validation, optional HID and 8 updates per boot");
+}
+
+static void testBrightness() {
+    FydetabEthernetController eth;
+    OSDictionary d;
+    OSNumber n;
+    d.brightness=&n;
+    brightnessTarget=&eth;
+    for (unsigned mask=0; mask<3; ++mask) {
+        privileges[1]=mask & 1;
+        privileges[2]=mask & 2;
+        assert(eth.setProperties(&d)==kIOReturnNotPrivileged);
+    }
+    privileges[1]=privileges[2]=true;
+    d.count=2;
+    assert(eth.setProperties(&d)==kIOReturnBadArgument);
+    d.count=1;
+    OSData data;
+    d.brightness=&data;
+    assert(eth.setProperties(&d)==kIOReturnBadArgument);
+    d.brightness=&n;
+    for (unsigned bits : {8u,16u,64u}) {
+        n.bits=bits;
+        assert(eth.setProperties(&d)==kIOReturnBadArgument);
+    }
+    n.bits=32;
+    for (uint64_t value : {0ull,1ull,9ull,101ull,0xffffffffull,0x10000000aull}) {
+        n.value=value;
+        assert(eth.setProperties(&d)==kIOReturnBadArgument);
+    }
+    n.value=10;
+    brightnessSink=nullptr;
+    assert(eth.setProperties(&d)==kIOReturnNotReady && !brightnessWrites);
+    brightnessSink=captureBrightness;
+    for (unsigned level=10; level<=100; ++level) {
+        privileges[0]=level & 1;
+        privileges[1]=privileges[2]=!privileges[0];
+        n.value=level;
+        brightnessResult = level==42 ? kIOReturnBusy : level==59 ? kIOReturnNotReady : kIOReturnSuccess;
+        assert(eth.setProperties(&d)==brightnessResult && brightnessWrites==level-9);
+    }
+    assert(!gReqConnect && !gReqDisconnect && !gReqScan && !sessions && !weatherStates);
+    privileges[0]=privileges[1]=privileges[2]=false;
+    brightnessTarget=nullptr;
+    puts("PASS brightness permissions, request validation, optional power service and result propagation");
+}
+
 int main() {
+    testBrightness();
+    testScreenAspect();
     FydetabEthernetController eth;
     OSDictionary dict;
     OSData data;
@@ -259,7 +393,13 @@ int main() {
     dict.count = 2;
     assert(eth.setProperties(&dict) == kIOReturnBadArgument);
     dict.count = 1;
+    assert(sessions == 0);
+    num.value = 0xefff;
+    assert(eth.setProperties(&dict) == kIOReturnSuccess && sessions == 0);
+    num.value = 0xffff;
+    assert(eth.setProperties(&dict) == kIOReturnSuccess && sessions == 1);
     for (unsigned i = 0; i < 30; ++i) assert(eth.setProperties(&dict) == kIOReturnSuccess);
+    sessions = 0;
     assert(notifications == 16 && !gReqConnect && !gReqDisconnect && !gReqScan);
     dict.desktop = nullptr;
     OSNumber diag;
@@ -284,7 +424,7 @@ int main() {
         diag.value = i % 15;
         assert(eth.setProperties(&dict) == kIOReturnSuccess);
     }
-    assert(stages == 15);
+    assert(stages == 15 && sessions == 1);
     dict.console = nullptr;
     dict.menuTrace = &diag;
     diag.value = 0x80000000;
@@ -316,6 +456,41 @@ int main() {
     for (unsigned i = 0; i < 6; ++i) assert(eth.setProperties(&dict) == kIOReturnSuccess);
     assert(states == 4 && widgets == 4 && traces == 16 && stages == 15 && notifications == 16);
     dict.widgetState = nullptr;
+    dict.widgetLog = &diag;
+    diag.value = 0x10000;
+    assert(eth.setProperties(&dict) == kIOReturnBadArgument);
+    diag.bits = 64; diag.value = 0xa123;
+    assert(eth.setProperties(&dict) == kIOReturnBadArgument);
+    diag.bits = 32;
+    privileges[1] = false;
+    assert(eth.setProperties(&dict) == kIOReturnNotPrivileged);
+    privileges[1] = true;
+    for (unsigned i = 0; i < 5; ++i) assert(eth.setProperties(&dict) == kIOReturnSuccess);
+    assert(widgetLogs == 1);
+    diag.value = 0x1000;
+    for (unsigned i = 0; i < 5; ++i) assert(eth.setProperties(&dict) == kIOReturnSuccess);
+    assert(widgetLogs == 2 && states == 4 && widgets == 4 && traces == 16 && stages == 15);
+    diag.value = 0x18000;
+    assert(eth.setProperties(&dict) == kIOReturnBadArgument);
+    diag.value = 0x12040;
+    for (unsigned i = 0; i < 3; ++i) assert(eth.setProperties(&dict) == kIOReturnSuccess);
+    assert(widgetLogs == 3);
+    dict.widgetLog = nullptr;
+    dict.weather = &diag;
+    diag.value = 64;
+    assert(eth.setProperties(&dict) == kIOReturnBadArgument);
+    diag.bits = 64; diag.value = 1;
+    assert(eth.setProperties(&dict) == kIOReturnBadArgument);
+    diag.bits = 32;
+    privileges[1] = false;
+    assert(eth.setProperties(&dict) == kIOReturnNotPrivileged);
+    privileges[1] = true;
+    for (unsigned i = 0; i < 64; ++i) {
+        diag.value = i;
+        assert(eth.setProperties(&dict) == kIOReturnSuccess);
+    }
+    assert(weatherStates == 1 && widgetLogs == 3);
+    dict.weather = nullptr;
     dict.data = &data;
     data.bytes.version = FY_WIFI_V1; data.bytes.op = FY_WIFI_SCAN;
     data.length--;
