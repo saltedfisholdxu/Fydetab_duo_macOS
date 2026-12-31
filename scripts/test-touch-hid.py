@@ -80,11 +80,16 @@ code = r"""
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include "MouseReport.h"
+
+static volatile uint32_t native_usb_mouse_head, native_usb_mouse_tail;
+static volatile uint32_t native_usb_mouse_ring[fydetabusb::kMouseRingCap];
 
 using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0;
 
 static unsigned mode = 0;
+static int cwArg = -1, mouseArg = -1;
 static bool hasFlipArg = false;
 static unsigned flipArgVal = 0;
 static volatile uint32_t native_touch_seq = 0, native_touch_count = 0, native_touch_hid_reports = 0;
@@ -92,6 +97,12 @@ static volatile int native_touch_xs[12] = {}, native_touch_ys[12] = {}, native_t
 
 static bool PE_parse_boot_argn(const char *key, unsigned *out, size_t n) {
     assert(n == sizeof(unsigned));
+    if (!strcmp(key, "fy-cw") || !strcmp(key, "fydetab-mouse-rot")) {
+        int value = !strcmp(key, "fy-cw") ? cwArg : mouseArg;
+        if (value < 0) return false;
+        *out = static_cast<unsigned>(value);
+        return true;
+    }
     if (!strcmp(key, "offline-hid-input")) {
         *out = mode;
         return mode != 0;
@@ -105,14 +116,27 @@ static bool PE_parse_boot_argn(const char *key, unsigned *out, size_t n) {
     return false;
 }
 
+static uint64_t clockNS;
+[[maybe_unused]] static uint64_t mach_absolute_time() { return clockNS; }
+[[maybe_unused]] static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
+static unsigned observedFlags[32] = {};
+[[maybe_unused]] static void IOLog(const char *format, unsigned flags) {
+    assert(!strcmp(format, "FydetabHid: gestures=0x%x\n"));
+    assert(flags > 0 && flags < 32 && ++observedFlags[flags] == 1);
+}
+static int failButton = -1;
 static std::vector<std::vector<unsigned char>> sentReports;
 static int sendBytes(const unsigned char *report, size_t size) {
-    assert(size == 6 || size == 62);
+    assert((size == 3 && report[0] == 4) || size == 4 || size == 6 || size == 62);
+    if (size == 6 && report[1] == failButton) {
+        failButton = -1;
+        return -1;
+    }
     sentReports.emplace_back(report, report + size);
     return kIOReturnSuccess;
 }
 static void native_hid_input_observed(int event, int status) {
-    assert(event == 6 && status == kIOReturnSuccess);
+    assert(event == 6 && (status == kIOReturnSuccess || status == -1));
 }
 """
 code += region("constexpr int kPanelWidth", "// Relative Mouse + Wheel")
@@ -126,6 +150,15 @@ code += region("    int prevIds[", "    IOReturn sendBytes(")
 code += region("    IOReturn sendPointerReport(", "    IOReturn sendButtonsCombined(")
 code += region("    void sendTouchScreen(", "    void handleTouchFrame(")
 code += handle_touch_src
+code += region("    int mouseRot =", "    int prevIds[")
+code += "    void configure() {\n"
+code += region("        invertPointerY = pointerFlipYRequested();", "        if (role == kRoleTouchScreen)")
+code += "    }\n"
+code += region("    void pollUsbInputs()", "        if (role != kRolePrimary) return;")
+code += "    }\n"
+code += "    void tick() {\n        Harness *self = this;\n"
+code += region("        self->pollUsbInputs();", "        timer->setTimeoutMS(8);")
+code += "    }\n"
 code += "};\n"
 
 code += r"""
@@ -218,6 +251,33 @@ int main() {
             assert(u16le(sentReports[0], 2) == c.expX && u16le(sentReports[0], 4) == c.expY);
         }
 
+        // Logical axes on the keyboard dock. Preserve the mapping through
+        // button-up even if the desktop reports a new aspect mid-contact.
+        h.folioCW = true;
+        assert(fydetabFolioMouseRotation(-1)==0);
+        for (const auto &c : corners) {
+            sentReports.clear();
+            fydetab_hid_screen_aspect(2);
+            fydetab_hid_screen_aspect(3);
+            int id=1, x=c.rawX, y=c.rawY;
+            publishFrame(1,&id,&x,&y);h.handleTouchFrame();
+            clockNS += 80000000;
+            h.tick();
+            fydetab_hid_screen_aspect(1);
+            publishFrame(1,&id,&x,&y);h.handleTouchFrame();
+            publishFrame(0,nullptr,nullptr,nullptr);h.handleTouchFrame();
+            assert(sentReports.size()==4);
+            for (auto &r : sentReports)
+                assert(u16le(r,2)==c.expY && u16le(r,4)==32767-c.expX);
+            assert(fydetabFolioMouseRotation(-1)==90);
+            sentReports.clear();
+            publishFrame(1,&id,&x,&y);h.handleTouchFrame();
+            publishFrame(0,nullptr,nullptr,nullptr);h.handleTouchFrame();
+            assert(u16le(sentReports[0],2)==c.expX && u16le(sentReports[0],4)==c.expY);
+        }
+        fydetab_hid_screen_aspect(2);
+        assert(fydetabFolioMouseRotation(-1)==0 && fydetabFolioMouseRotation(90)==90);
+        h.folioCW=false;
         // boot-55.log down #2 (832, 592) -> drag to down #3 (679, 2212) -> lift -> idle.
         sentReports.clear();
         int id = 1, x1 = 832, y1 = 592, x2 = 679, y2 = 2212;
@@ -337,6 +397,281 @@ int main() {
         }
     }
 
+    // 6. Exercise the folio ring and real startup policy before and after the Aqua report.
+    {
+        Harness h;
+        h.role = kRoleMouse;
+        hasFlipArg = false;
+        auto motion = [&](int dx, int dy) {
+            assert(fydetabusb::mouseRingPush(native_usb_mouse_ring, &native_usb_mouse_head,
+                                             &native_usb_mouse_tail, 1, 7, -4, -1, true));
+            sentReports.clear();
+            h.pollUsbInputs();
+            assert(sentReports.size() == 1 && sentReports[0].size() == 4);
+            const auto &r = sentReports[0];
+            assert(r[0] == 1 && int8_t(r[1]) == dx && int8_t(r[2]) == dy && int8_t(r[3]) == -1);
+        };
+        gFydetabScreenAspect = 0;
+        h.configure();
+        motion(4, 7);    // Original portrait entry.
+        cwArg = 1;
+        h.configure();
+        motion(7, -4);   // Login window, before Aqua starts.
+        fydetab_hid_screen_aspect(1);
+        motion(4, 7);
+        fydetab_hid_screen_aspect(2);
+        motion(7, -4);
+        mouseArg = 270;
+        h.configure();
+        motion(-4, -7);
+        mouseArg = -1;
+    }
+
+    // 7. A native gesture keeps its axes while any ID survives. Lifts always
+    // carry the last logical coordinates, even when the next gesture starts.
+    {
+        Harness h;
+        h.role = kRoleTouchScreen;
+        cwArg = 1;
+        gFydetabScreenAspect = 0;
+        h.configure();
+        int ids[] = {0, 1, 2, 3, 4};
+        int xs[] = {1599, 1599, 0, 0, 832};
+        int ys[] = {0, 2559, 0, 2559, 592};
+        auto frame = [&](unsigned first, unsigned count, unsigned expected) {
+            sentReports.clear();
+            publishFrame(count, ids + first, xs + first, ys + first);
+            h.handleTouchFrame();
+            assert(sentReports.size() == 1 && sentReports[0].size() == 62);
+            assert(sentReports[0][0] == 3 && sentReports[0][61] == expected);
+        };
+        auto check = [&](unsigned slot, int id, unsigned flags, unsigned x, unsigned y) {
+            const auto &r = sentReports[0];
+            unsigned off = 1 + slot * 6;
+            assert(r[off] == flags && r[off + 1] == id);
+            assert(u16le(r, off + 2) == x && u16le(r, off + 4) == y);
+        };
+        frame(0, 4, 4);
+        check(0, 0, 3, 0, 0);
+        check(1, 1, 3, 32767, 0);
+        check(2, 2, 3, 0, 32767);
+        check(3, 3, 3, 32767, 32767);
+        fydetab_hid_screen_aspect(1);
+        frame(3, 2, 5);
+        check(0, 3, 3, 32767, 32767);
+        check(1, 4, 3, scaleCoord(592, 2560), 32767 - scaleCoord(832, 1600));
+        check(2, 0, 2, 0, 0);
+        frame(0, 1, 3);  // Both old fingers lifted, a new portrait contact arrives.
+        check(0, 0, 3, 32767, 0);
+        check(1, 3, 2, 32767, 32767);
+        check(2, 4, 2, scaleCoord(592, 2560), 32767 - scaleCoord(832, 1600));
+        fydetab_hid_screen_aspect(2);
+        frame(0, 1, 1);
+        check(0, 0, 3, 32767, 0);
+        frame(0, 0, 1);
+        check(0, 0, 2, 32767, 0);
+        frame(0, 1, 1);
+        check(0, 0, 3, 0, 0);
+    }
+    // 8. Entry 4 still uses the absolute mouse at login. A second contact
+    // within the decision window must not press a control under the first.
+    {
+        Harness h;
+        cwArg = 1;
+        mode = 1;
+        gFydetabScreenAspect = 0;
+        h.configure();
+        int ids[] = {0, 2, 5};
+        int xs[] = {1200, 1100, 600};
+        int ys[] = {1500, 1700, 700};
+        auto frame = [&](unsigned n, unsigned ms=8) {
+            clockNS += ms * 1000000ull;
+            sentReports.clear();
+            publishFrame(n, ids, xs, ys);
+            h.handleTouchFrame();
+            h.handleTouchFrame(); // duplicate seqlock must not duplicate actions
+        };
+        auto check = [&](unsigned i, unsigned button, int x, int y) {
+            assert(i < sentReports.size());
+            const auto &r = sentReports[i];
+            assert(r.size() == 6 && r[0] == 3 && r[1] == button);
+            assert(u16le(r,2) == scaleCoord(y,2560) && u16le(r,4) == 32767 - scaleCoord(x,1600));
+        };
+        auto wheel = [&](int up, int right) {
+            assert(sentReports.size() == 1 && sentReports[0].size() == 3);
+            const auto &r = sentReports[0];
+            assert(r[0] == 4 && int8_t(r[1]) == up && int8_t(r[2]) == right);
+        };
+        // boot-84 down #6 started with two contacts. Place the pointer
+        // over the window under their midpoint without clicking.
+        frame(2);
+        assert(sentReports.size() == 1);
+        check(0,0,1150,1600);
+        frame(1);
+        assert(sentReports.empty());
+        frame(0);
+        assert(sentReports.size() == 2);
+        check(0,2,1150,1600);
+        check(1,0,1150,1600);
+        frame(0);
+        assert(sentReports.empty());
+
+        // A quick single tap produces a down/up pair, never a stale timeout.
+        frame(1);
+        assert(sentReports.size() == 1);
+        check(0,0,1200,1500);
+        frame(0,20);
+        assert(sentReports.size() == 2);
+        check(0,1,1200,1500);
+        check(1,0,1200,1500);
+        clockNS += 80000000;
+        h.tick();
+        assert(sentReports.size() == 2);
+
+        // Clocked hold and immediate drag. A late second finger releases the
+        // drag at its last position and cannot synthesize a secondary click.
+        frame(1);
+        clockNS += 32000000;
+        h.tick();
+        assert(sentReports.size() == 1);
+        clockNS += 24000000;
+        h.tick();
+        assert(sentReports.size() == 2);
+        check(1,1,1200,1500);
+        frame(2);
+        assert(sentReports.size() == 2);
+        check(0,0,1200,1500);
+        check(1,0,1150,1600);
+        frame(0);
+        assert(sentReports.empty());
+        frame(1);
+        xs[0] += 14;
+        frame(1);
+        assert(sentReports.size() == 2);
+        check(0,1,1200,1500);
+        check(1,1,1214,1500);
+        frame(0);
+        check(0,0,1214,1500);
+        xs[0] -= 14;
+
+        // Slightly staggered placement, jitter, accumulated motion, reversal,
+        // orientation pinning, and a surviving finger after a scroll.
+        frame(1);
+        frame(2,24);
+        assert(sentReports.size() == 1);
+        check(0,0,1150,1600);
+        fydetab_hid_screen_aspect(1);
+        for (int i=1; i<=4; ++i) {
+            xs[0] += 10; xs[1] += 10;
+            frame(2);
+            if (i==4) wheel(1,0); else assert(sentReports.empty());
+        }
+        ys[0] += 120; ys[1] += 120;
+        frame(2);
+        assert(sentReports.empty()); // vertical axis stays locked
+        xs[0] -= 80; xs[1] -= 80;
+        frame(2);
+        wheel(-2,0);
+        frame(1);
+        frame(1,80);
+        assert(sentReports.empty());
+        frame(0);
+        assert(sentReports.empty());
+        frame(2);
+        ys[0] += 40; ys[1] += 40;
+        frame(2);
+        wheel(-1,0); // portrait fallback
+        frame(0);
+        fydetab_hid_screen_aspect(2);
+
+        // Horizontal pan, reorder, coalesced large jump (bounded once).
+        frame(2);
+        for (auto *a : {ids, xs, ys}) { int v=a[1]; a[1]=a[0]; a[0]=v; }
+        ys[0] -= 40; ys[1] -= 40;
+        frame(2);
+        wheel(0,-1);
+        ys[0] += 600; ys[1] += 600;
+        frame(2);
+        wheel(0,5);
+        frame(2);
+        assert(sentReports.empty());
+        frame(0);
+        assert(sentReports.empty());
+
+        // Returning through the scroll origin must not unlock the axis.
+        frame(2);
+        xs[0] += 40; xs[1] += 40;
+        frame(2);
+        wheel(1,0);
+        xs[0] -= 40; xs[1] -= 40;
+        frame(2);
+        wheel(-1,0);
+        ys[0] -= 40; ys[1] -= 40;
+        frame(2);
+        assert(sentReports.empty());
+        frame(0);
+        assert(sentReports.empty());
+
+        // Opposite motion, long press, third finger, and contact replacement
+        // must not trigger a click or scroll, even if one finger lingers.
+        for (unsigned i=0; i<5; ++i) {
+            frame(2);
+            if (i==0) { xs[0] -= 170; xs[1] += 60; frame(2); }
+            if (i==1) frame(2,300);
+            if (i==2) frame(3);
+            if (i==3) { ids[1] = 4; frame(2); }
+            if (i==4) { ys[0] -= 100; frame(1); }
+            assert(sentReports.empty());
+            frame(1);
+            assert(sentReports.empty());
+            frame(0);
+            assert(sentReports.empty());
+        }
+        // A bad frame terminates a drag, without clamped coordinates or
+        // arithmetic on incoming values that are outside Himax bounds.
+        frame(1);
+        clockNS += 64000000;
+        h.tick();
+        failButton = 0;
+        int oldX = xs[0];
+        xs[0] = INT32_MIN;
+        frame(2);
+        assert(sentReports.empty() && failButton == -1);
+        h.tick();
+        assert(sentReports.size() == 1);
+        check(0,0,oldX,ys[0]);
+        xs[0] = oldX;
+        frame(1);
+        frame(0);
+        assert(sentReports.empty());
+
+        // A tail that changes identity is not a secondary click.
+        frame(2);
+        frame(1);
+        ids[0] = 8;
+        frame(1);
+        frame(0);
+        assert(sentReports.empty());
+
+        // If IOHID rejects the release of a secondary click, the 8 ms
+        // workloop retries button-up without pressing a second time.
+        frame(2);
+        failButton = 0;
+        frame(0);
+        assert(sentReports.size() == 1 && sentReports[0][1] == 2 && failButton == -1);
+        h.tick();
+        h.tick();
+        assert(sentReports.size() == 2 && sentReports[1][1] == 0);
+        assert(observedFlags[31] == 1); // pair, wheel, pan, secondary, IOHID error
+        // Report 4 lives inside the mouse collection, leaving the original
+        // keyboard, absolute report and folio layout intact.
+        constexpr uint8_t scroll[] = {
+            0x85,4, 0x09,0x38, 0x15,0x81, 0x25,0x7f, 0x35,0, 0x45,0,
+            0x75,8, 0x95,1, 0x81,6, 0x05,0x0c, 0x0a,0x38,0x02, 0x81,6, 0xc0,0xc0
+        };
+        assert(!memcmp(kMacHidReportDescriptor + sizeof(kMacHidReportDescriptor) - sizeof(scroll),
+                       scroll, sizeof(scroll)));
+    }
     return 0;
 }
 """
@@ -347,6 +682,8 @@ with tempfile.TemporaryDirectory(prefix="fydetab-touch-") as d:
         [
             "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+            # Mouse ring imports are weak in XNU, always linked in this harness.
+            "-Wno-pointer-bool-conversion", "-I", str(repo / "package/FydetabUsb"),
             "-x", "c++", "-", "-o", str(exe),
         ],
         input=code,
@@ -354,4 +691,4 @@ with tempfile.TemporaryDirectory(prefix="fydetab-touch-") as d:
         check=True,
     )
     subprocess.run([str(exe)], check=True)
-print("PASS ASan/UBSan touch HID: mode=1 (unflipped 4-corner/boot-55/drag/flipy=1), mode=2 (displayUUID parity/10-finger swap lifts/cap)")
+print("PASS ASan/UBSan touch HID: mode=1 (CW90 contact pin/portrait fallback/unflipped 4-corner/boot-55/drag/flipy=1), two-finger scroll/pan/secondary/tail/retry, folio ring/overrides, mode=2 (CW90 gestures/displayUUID parity/10-finger swap lifts/cap)")

@@ -120,6 +120,7 @@ struct HidDev {
   bool inUse = false;
   bool isMouse = false;
   bool isBootMouse = false;
+  bool kbdBoot = false;
   bool low = false;
   uint8_t devAddr = 0;
   uint8_t iface = 0, ep = 0, maxPacket = 8;
@@ -200,6 +201,34 @@ void delayUs(uint32_t us) {
 void bumpSeq(volatile uint32_t *seq) {
   __atomic_fetch_add(seq, 1, __ATOMIC_SEQ_CST);
   __asm__ volatile("dmb sy" ::: "memory");
+}
+
+// One desktop-initiated, non-renewable diagnostic window. One atomic
+// protects expiry and eight sticky booleans across OHCI and IOHID threads.
+// No key identity, report contents, event times, or sequences are retained.
+constexpr unsigned kCtrlUsb = 1, kCtrlChord = 2, kCtrlHid = 4, kCtrlArray = 8;
+constexpr unsigned kShiftUsb = 16, kShiftChord = 32, kShiftHid = 64, kShiftArray = 128;
+constexpr unsigned kModifierFlagBits = 8;
+constexpr uint64_t kModifierClosed = 1;  // zero deadline, cannot be reopened
+uint64_t gModifierWindow = 0;  // deadline in microseconds << kModifierFlagBits | flags
+
+void noteModifier(unsigned bits) {
+  uint64_t state = __atomic_load_n(&gModifierWindow, __ATOMIC_RELAXED);
+  while ((state >> kModifierFlagBits) > nowUs() && (state | bits) != state) {
+    if (__atomic_compare_exchange_n(&gModifierWindow, &state, state | bits, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+  }
+}
+
+bool modifierHeartbeat(uint64_t now, unsigned *flags) {
+  uint64_t state = __atomic_load_n(&gModifierWindow, __ATOMIC_RELAXED);
+  if (!(state >> kModifierFlagBits)) return false;
+  if (now >= (state >> kModifierFlagBits)) {
+    state = __atomic_exchange_n(&gModifierWindow, kModifierClosed, __ATOMIC_RELAXED);
+    if (!(state >> kModifierFlagBits)) return false;
+  }
+  *flags = static_cast<unsigned>(state & ((1u << kModifierFlagBits) - 1u));
+  return true;
 }
 
 void mmioWrite32(uint64_t phys, uint32_t value) {
@@ -683,6 +712,34 @@ void publishReport(HidDev *d, const uint8_t *data) {
     }
     bumpSeq(&native_usb_mouse_seq);
   } else {
+    // The folio's six-key array accepts 0..255, virtual Report 1 only
+    // 0..101. Fold explicit Ctrl/Shift into their standard modifier bits
+    // for this report only. Preserve the remaining keys in original order.
+    uint8_t boot[8] = {data[0], data[1]};
+    uint8_t arrayMods = 0;
+    if (d->kbdBoot && d->maxPacket == 8 && data[1] == 0) {
+      unsigned out = 2;
+      for (unsigned i = 2; i < 8; ++i) {
+        const uint8_t usage = data[i];
+        if (usage == 0xe0 || usage == 0xe1 || usage == 0xe4 || usage == 0xe5)
+          arrayMods |= static_cast<uint8_t>(1u << (usage - 0xe0));
+        else
+          boot[out++] = usage;
+      }
+      if (arrayMods) {
+        boot[0] |= arrayMods;
+        data = boot;
+      }
+    }
+    if (data[0] & 0x33u) {
+      const bool chord = fydetabusb::kbdHasOrdinaryKey(data);
+      unsigned bits = 0;
+      if (data[0] & 0x11u)
+        bits |= kCtrlUsb | (chord ? kCtrlChord : 0u) | ((arrayMods & 0x11u) ? kCtrlArray : 0u);
+      if (data[0] & 0x22u)
+        bits |= kShiftUsb | (chord ? kShiftChord : 0u) | ((arrayMods & 0x22u) ? kShiftArray : 0u);
+      noteModifier(bits);
+    }
     if (!kbdRingPush(native_usb_kbd_ring, &native_usb_kbd_head, &native_usb_kbd_tail, data)) {
       __atomic_fetch_add(&native_usb_kbd_drops, 1u, __ATOMIC_RELAXED);
     }
@@ -820,7 +877,9 @@ bool bindHidDevice(Host *h, uint8_t devAddr, bool low, uint8_t mps0) {
   if (haveKbd) {
     kbd.devAddr = devAddr;
     kbd.low = low;
-    ctrlTransferTo(h, devAddr, low, mps0, 0x21, kHidReqSetProtocol, 0, kbd.iface, nullptr, 0);
+    kbd.kbdBoot = ctrlTransferTo(h, devAddr, low, mps0, 0x21, kHidReqSetProtocol, 0, kbd.iface, nullptr, 0);
+    printf("fydetab-usb: kbd_boot=%u packet=%u desc_len=%u\n",
+           kbd.kbdBoot ? 1u : 0u, kbd.maxPacket, kbd.reportDescLen);
     ctrlTransferTo(h, devAddr, low, mps0, 0x21, kHidReqSetIdle, 0, kbd.iface, nullptr, 0);
   }
   if (haveMouse) {
@@ -1080,6 +1139,13 @@ void usbThread(void *, wait_result_t) {
                __atomic_load_n(&native_usb_kbd_drops, __ATOMIC_RELAXED),
                &fydetab_kbd_hid_ok ? __atomic_load_n(&fydetab_kbd_hid_ok, __ATOMIC_RELAXED) : 0u,
                &fydetab_kbd_hid_errors ? __atomic_load_n(&fydetab_kbd_hid_errors, __ATOMIC_RELAXED) : 0u);
+      unsigned flags = 0;
+      if (modifierHeartbeat(now, &flags)) {
+        printf("fydetab-usb: ctrl_usb=%u ctrl_chord=%u ctrl_hid=%u ctrl_array=%u\n",
+               flags & 1u, (flags >> 1) & 1u, (flags >> 2) & 1u, (flags >> 3) & 1u);
+        printf("fydetab-usb: shift_usb=%u shift_chord=%u shift_hid=%u shift_array=%u\n",
+               (flags >> 4) & 1u, (flags >> 5) & 1u, (flags >> 6) & 1u, (flags >> 7) & 1u);
+      }
       gPollFrames = gPollReports = 0;
       last = now;
     }
@@ -1087,6 +1153,24 @@ void usbThread(void *, wait_result_t) {
 }
 
 }  // namespace
+
+extern "C" void fydetab_kbd_session(int active) {
+  if (!active) {
+    __atomic_store_n(&gModifierWindow, kModifierClosed, __ATOMIC_RELAXED);
+    return;
+  }
+  uint64_t initial = 0;
+  __atomic_compare_exchange_n(&gModifierWindow, &initial, (nowUs() + 180000000ull) << kModifierFlagBits,
+                              false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+extern "C" void fydetab_kbd_ctrl_hid(void) {
+  noteModifier(kCtrlHid);
+}
+
+extern "C" void fydetab_kbd_shift_hid(void) {
+  noteModifier(kShiftHid);
+}
 
 extern "C" void fydetab_usb_start(void) {
   static bool started = false;

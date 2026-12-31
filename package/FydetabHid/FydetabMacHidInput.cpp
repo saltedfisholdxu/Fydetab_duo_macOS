@@ -4,6 +4,7 @@
 //       Report 1: Boot Keyboard (8 B)  <- FydetabUsb magnetic folio keyboard (native_usb_kbd)
 //       Report 2: Consumer Control     <- FydetabPower SARADC Vol+/Vol- + FydetabUsb folio keys
 //       Report 3: Absolute Pointer     <- FydetabPower Himax HX83121A 1600x2560 touch (0..32767)
+//       Report 4: Wheel + AC Pan       <- two-finger gestures on the matching pointer
 //   - Secondary Relative Mouse IOHIDDevice (FydetabUsbMouseHid):
 //       Report 1: Relative Mouse+Wheel <- FydetabUsb folio touchpad ring (native_usb_mouse_ring)
 //   - Optional Native Touch Screen IOHIDDevice (offline-hid-input=2):
@@ -14,6 +15,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSIterator.h>
@@ -26,6 +28,8 @@
 #include "MouseReport.h"
 
 extern "C" void native_hid_input_observed(unsigned, int);
+extern "C" void fydetab_kbd_ctrl_hid(void) __attribute__((weak_import));
+extern "C" void fydetab_kbd_shift_hid(void) __attribute__((weak_import));
 extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
 extern "C" void fydetab_vop_console_toggle(void) __attribute__((weak_import));
@@ -126,6 +130,19 @@ static const unsigned char kMacHidReportDescriptor[] = {
     0x75, 0x10,       //     Report Size (16)
     0x95, 0x02,       //     Report Count (2)
     0x81, 0x02,       //     Input (Data, Var, Abs)
+    // Relative scroll axes on a separate report. Report 3 stays six bytes.
+    0x85, 0x04,       //     Report ID (4)
+    0x09, 0x38,       //     Usage (Wheel)
+    0x15, 0x81,       //     Logical Minimum (-127)
+    0x25, 0x7f,       //     Logical Maximum (127)
+    0x35, 0x00,       //     Clear inherited physical range of absolute axes
+    0x45, 0x00,
+    0x75, 0x08,       //     Report Size (8)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x06,       //     Input (Data, Var, Rel)
+    0x05, 0x0c,       //     Usage Page (Consumer)
+    0x0a, 0x38, 0x02, //     Usage (AC Pan)
+    0x81, 0x06,       //     Input (Data, Var, Rel)
     0xc0,             //   End Collection (Physical)
     0xc0,             // End Collection (Application)
 };
@@ -194,6 +211,14 @@ uint16_t scaleCoord(int value, int maxVal) {
     return static_cast<uint16_t>((static_cast<uint64_t>(value) * 32767ull) / static_cast<uint64_t>(limit));
 }
 
+// Inverse of the CW90 scanout transform, in the shared 15-bit HID range.
+void mapPanelPoint(int rawX, int rawY, bool cw, uint16_t &x, uint16_t &y) {
+    const uint16_t px = scaleCoord(rawX, kPanelWidth);
+    const uint16_t py = scaleCoord(rawY, kPanelHeight);
+    x = cw ? py : px;
+    y = cw ? static_cast<uint16_t>(32767u - px) : py;
+}
+
 // Deterministic RFC 4122 v5 UUID matching NativeLegacyDisplay::containerID() (FNV-1a of
 // /chosen/unique-chip-id + "builtin-display-container") so WindowServer's
 // WSHIDDisplayEventListener binds kRoleTouchScreen to the framebuffer's IOMFBUUID.
@@ -222,6 +247,22 @@ enum FydetabHidRole : uint8_t {
     kRoleTouchScreen = 2,
 };
 
+// A requested CW90 display may remain portrait on this OS. Once Aqua
+// reports the real aspect, follow it without altering a gesture in flight.
+// The unrotated menu and explicit mouse overrides ignore this signal.
+static unsigned gFydetabScreenAspect;
+extern "C" void fydetab_hid_screen_aspect(unsigned aspect) {
+    if (aspect == 1 || aspect == 2) __atomic_store_n(&gFydetabScreenAspect, aspect, __ATOMIC_RELAXED);
+}
+
+static inline bool fydetabFolioLandscape() {
+    return __atomic_load_n(&gFydetabScreenAspect, __ATOMIC_RELAXED) != 1;
+}
+
+static inline int fydetabFolioMouseRotation(int fixed) {
+    return fixed < 0 ? (fydetabFolioLandscape() ? 0 : 90) : fixed;
+}
+
 class FydetabMacHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(FydetabMacHidInput)
 
@@ -232,7 +273,28 @@ class FydetabMacHidInput : public IOHIDDevice {
     uint32_t lastTouchSeq = 0;
     bool wasDown = false;
     bool invertPointerY = false;
+    bool folioCW = false;
+    bool contactCW = false;
     uint16_t lastX = 0, lastY = 0;
+
+    // Only the folio desktop's emulated pointer uses these states. The touch
+    // sink and the existing 8 ms timer both run under the same workloop gate.
+    enum class Phase { Idle, Pending, Drag, Pair, Tail, Ignore };
+    Phase phase = Phase::Idle;
+    struct Finger {
+        int id, x, y;
+        bool moved(int px, int py, int slop) const {
+            return px < x - slop || px > x + slop || py < y - slop || py > y + slop;
+        }
+    };
+    Finger first = {}, second = {};
+    uint64_t began = 0;
+    bool canTap = false;
+    enum class Axis { Undecided, Vertical, Horizontal };
+    Axis scrollAxis = Axis::Undecided;
+    int scrollOffset = 0;
+    unsigned releaseRetries = 0;
+    unsigned gestureFlags = 0;
 
     uint32_t lastKbdSeq = 0;
     uint32_t lastConsSeq = 0;
@@ -274,11 +336,7 @@ class FydetabMacHidInput : public IOHIDDevice {
 
     void sendTouchScreen(unsigned count, const int *ids, const int *xs, const int *ys) {
         const unsigned activeCount = count > kTouchFingers ? kTouchFingers : count;
-        uint16_t activeX[kTouchFingers] = {}, activeY[kTouchFingers] = {};
-        for (unsigned i = 0; i < activeCount; ++i) {
-            activeX[i] = scaleCoord(xs[i], kPanelWidth);
-            activeY[i] = scaleCoord(ys[i], kPanelHeight);
-        }
+        bool continuing = false;
         int liftIds[kTouchFingers];
         uint16_t liftX[kTouchFingers] = {}, liftY[kTouchFingers] = {};
         unsigned liftCount = 0;
@@ -288,18 +346,22 @@ class FydetabMacHidInput : public IOHIDDevice {
             for (unsigned i = 0; i < activeCount; ++i) {
                 if (ids[i] == prevIds[p]) { stillDown = true; break; }
             }
-            if (!stillDown) {
+            if (stillDown) {
+                continuing = true;
+            } else {
                 liftIds[liftCount] = prevIds[p];
                 liftX[liftCount] = prevX[p];
                 liftY[liftCount] = prevY[p];
                 ++liftCount;
             }
         }
+        // All fingers in one gesture share axes, including fingers added
+        // after an aspect change. Lifts above retain their original positions.
+        if (activeCount && !continuing) contactCW = folioCW && fydetabFolioLandscape();
         for (unsigned p = 0; p < kTouchFingers; ++p) {
             if (p < activeCount) {
                 prevIds[p] = ids[p];
-                prevX[p] = activeX[p];
-                prevY[p] = activeY[p];
+                mapPanelPoint(xs[p], ys[p], contactCW, prevX[p], prevY[p]);
             } else {
                 prevIds[p] = -1;
             }
@@ -327,7 +389,7 @@ class FydetabMacHidInput : public IOHIDDevice {
             report[0] = 3;
             unsigned slot = 0;
             for (unsigned i = 0; i < activeCount; ++i) {
-                packContact(report, slot++, 0x03, ids[i], activeX[i], activeY[i]);  // Tip Switch + Confidence
+                packContact(report, slot++, 0x03, ids[i], prevX[i], prevY[i]);  // Tip Switch + Confidence
             }
             for (unsigned k = 0; k < liftCount; ++k) {
                 packContact(report, slot++, 0x02, liftIds[k], liftX[k], liftY[k]);  // Confidence=1, Tip=0 (lift)
@@ -348,11 +410,165 @@ class FydetabMacHidInput : public IOHIDDevice {
             memset(report, 0, sizeof(report));
             report[0] = 3;
             for (unsigned i = 0; i < activeCount; ++i) {
-                packContact(report, i, 0x03, ids[i], activeX[i], activeY[i]);
+                packContact(report, i, 0x03, ids[i], prevX[i], prevY[i]);
             }
             report[1 + kTouchFingers * 6] = static_cast<unsigned char>(activeCount);
             emitReport(report, sizeof(report));
         }
+    }
+
+    // One cumulative edge per capability per boot, never contact data.
+    void markGesture(unsigned flag) {
+        if (gestureFlags & flag) return;
+        gestureFlags |= flag;
+        IOLog("FydetabHid: gestures=0x%x\n", gestureFlags);
+    }
+
+    bool pointerResult(IOReturn rc) {
+        native_hid_input_observed(6, rc);
+        native_touch_hid_reports = native_touch_hid_reports + 1;
+        if (rc != kIOReturnSuccess) markGesture(16u);
+        return rc == kIOReturnSuccess;
+    }
+
+    bool point(uint8_t buttons) {
+        return pointerResult(sendPointerReport(buttons, lastX, lastY));
+    }
+
+    bool releasePointer() {
+        if (point(0)) return true;
+        releaseRetries = 3;
+        phase = Phase::Ignore;
+        return false;
+    }
+
+    uint64_t elapsedMS() const {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+        return ns / 1000000;
+    }
+
+    void pollPointer() {
+        if (releaseRetries) {
+            --releaseRetries;
+            if (point(0)) releaseRetries = 0;
+        } else if (phase == Phase::Pending && elapsedMS() >= 48) {
+            phase = point(1) ? Phase::Drag : Phase::Ignore;
+        }
+    }
+
+    // Both fingers must cross a step in the same direction. Keep the
+    // sub-step remainder and drop excessive motion after a delayed IRQ.
+    static int commonMotion(int a, int b) {
+        if (a > 0 && b > 0) return a < b ? a : b;
+        if (a < 0 && b < 0) return a > b ? a : b;
+        return 0;
+    }
+
+    void scrollPair(int dx0, int dy0, int dx1, int dy1) {
+        constexpr int step = 40; // native panel pixels
+        if (contactCW) {
+            const int x0 = dx0, x1 = dx1;
+            dx0 = dy0; dx1 = dy1;
+            dy0 = -x0; dy1 = -x1;
+        }
+        if (scrollAxis == Axis::Undecided) {
+            const int x = commonMotion(dx0, dx1);
+            const int y = commonMotion(dy0, dy1);
+            const int ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+            if (ax < step && ay < step) return;
+            scrollAxis = ax > ay ? Axis::Horizontal : Axis::Vertical;
+        }
+        const bool horizontal = scrollAxis == Axis::Horizontal;
+        int ticks = commonMotion((horizontal ? dx0 : dy0) - scrollOffset,
+                                 (horizontal ? dx1 : dy1) - scrollOffset) / step;
+        if (!ticks) return;
+        scrollOffset += ticks * step;
+        if (ticks < -5) ticks = -5;
+        if (ticks > 5) ticks = 5;
+        const int wheel = horizontal ? 0 : (invertPointerY ? ticks : -ticks);
+        const unsigned char report[3] = {4, static_cast<uint8_t>(wheel),
+                                         static_cast<uint8_t>(horizontal ? ticks : 0)};
+        if (pointerResult(sendBytes(report, sizeof(report)))) markGesture(horizontal ? 4u : 2u);
+    }
+
+    void handleFolioPointer(unsigned count, const int *ids, const int *xs, const int *ys) {
+        if (!count) {
+            // Complete a fast single tap synchronously. A lingering finger
+            // after a two-finger action must never start a new left click.
+            if (phase == Phase::Pending && point(1)) phase = Phase::Drag;
+            if (phase == Phase::Drag) releasePointer();
+            if ((phase == Phase::Pair || phase == Phase::Tail) && canTap && elapsedMS() <= 250) {
+                if (point(2) && releasePointer()) markGesture(8u);
+            }
+            phase = Phase::Idle;
+            return;
+        }
+        bool invalid = count > 2 || (count == 2 && ids[0] == ids[1]);
+        for (unsigned i = 0; !invalid && i < count; ++i) {
+            invalid = static_cast<unsigned>(xs[i]) >= kPanelWidth || static_cast<unsigned>(ys[i]) >= kPanelHeight ||
+                      static_cast<unsigned>(ids[i]) >= kTouchFingers;
+        }
+        if (releaseRetries || phase == Phase::Ignore || invalid) {
+            if (phase == Phase::Drag) releasePointer();
+            phase = Phase::Ignore;
+            return;
+        }
+        if (phase == Phase::Idle) {
+            contactCW = fydetabFolioLandscape();
+            began = mach_absolute_time();
+            if (count == 1) {
+                first = {ids[0], xs[0], ys[0]};
+                mapPanelPoint(xs[0], ys[0], contactCW, lastX, lastY);
+                phase = point(0) ? Phase::Pending : Phase::Ignore;
+                return;
+            }
+        }
+        if (phase == Phase::Pair || phase == Phase::Tail) {
+            if (count == 1) {
+                if (phase == Phase::Pair && ids[0] == second.id) first = second;
+                if (ids[0] != first.id || first.moved(xs[0], ys[0], 16)) canTap = false;
+                phase = Phase::Tail;
+                return;
+            }
+            const unsigned i = ids[0] == first.id ? 0 : 1, j = 1 - i;
+            if (phase == Phase::Tail || ids[i] != first.id || ids[j] != second.id) {
+                phase = Phase::Ignore;
+                return;
+            }
+            if (first.moved(xs[i], ys[i], 16) || second.moved(xs[j], ys[j], 16)) canTap = false;
+            scrollPair(xs[i] - first.x, ys[i] - first.y, xs[j] - second.x, ys[j] - second.y);
+            return;
+        }
+        if (count == 2) {
+            canTap = phase == Phase::Idle;
+            if (phase == Phase::Pending) {
+                const unsigned i = ids[0] == first.id ? 0 : 1;
+                canTap = ids[i] == first.id && !first.moved(xs[i], ys[i], 16) && elapsedMS() < 48;
+            }
+            if (phase == Phase::Drag && !releasePointer()) return;
+            first = {ids[0], xs[0], ys[0]};
+            second = {ids[1], xs[1], ys[1]};
+            scrollAxis = Axis::Undecided;
+            scrollOffset = 0;
+            mapPanelPoint((first.x + second.x) / 2, (first.y + second.y) / 2, contactCW, lastX, lastY);
+            phase = point(0) ? Phase::Pair : Phase::Ignore;
+            markGesture(1u);
+            return;
+        }
+        if (ids[0] != first.id) {
+            if (phase == Phase::Drag) releasePointer();
+            phase = Phase::Ignore;
+            return;
+        }
+        if (phase == Phase::Pending) {
+            // Press at the original point before the first drag displacement.
+            if (!first.moved(xs[0], ys[0], 8) && elapsedMS() < 48) return;
+            phase = point(1) ? Phase::Drag : Phase::Ignore;
+            if (phase != Phase::Drag) return;
+        }
+        mapPanelPoint(xs[0], ys[0], contactCW, lastX, lastY);
+        point(1);
     }
 
     void handleTouchFrame() {
@@ -375,11 +591,15 @@ class FydetabMacHidInput : public IOHIDDevice {
             sendTouchScreen(count, ids, xs, ys);
             return;
         }
+        if (folioCW) {
+            handleFolioPointer(count, ids, xs, ys);
+            return;
+        }
         IOReturn rc = kIOReturnSuccess;
         bool sent = false;
         if (count > 0) {
-            const uint16_t x = scaleCoord(xs[0], kPanelWidth);
-            const uint16_t y = scaleCoord(ys[0], kPanelHeight);
+            uint16_t x, y;
+            mapPanelPoint(xs[0], ys[0], false, x, y);
             if (!wasDown) {
                 rc = sendPointerReport(0, x, y);
                 if (rc == kIOReturnSuccess) rc = sendPointerReport(1, x, y);
@@ -422,6 +642,11 @@ class FydetabMacHidInput : public IOHIDDevice {
         kbdConsoleKeyHeld = consoleKeyNow;
         const IOReturn rc = sendBytes(report, sizeof(report));
         native_hid_input_observed(3, rc);
+        const bool shiftHeld = (raw[0] & 0x22u) != 0;
+        if (rc == kIOReturnSuccess && (ctrlHeld || shiftHeld) && fydetabusb::kbdHasOrdinaryKey(report + 1)) {
+            if (ctrlHeld && &fydetab_kbd_ctrl_hid) fydetab_kbd_ctrl_hid();
+            if (shiftHeld && &fydetab_kbd_shift_hid) fydetab_kbd_shift_hid();
+        }
     }
 
     void pollUsbInputs() {
@@ -432,7 +657,7 @@ class FydetabMacHidInput : public IOHIDDevice {
                 for (unsigned n = 0; n < 64 && fydetabusb::mouseRingPop(native_usb_mouse_ring, &native_usb_mouse_head,
                                                                         &native_usb_mouse_tail, &btn, &rawDx, &rawDy, &wheel); ++n) {
                     int8_t dx = rawDx, dy = rawDy;
-                    fydetabusb::rotateMouseDelta(mouseRot, rawDx, rawDy, &dx, &dy);
+                    fydetabusb::rotateMouseDelta(fydetabFolioMouseRotation(mouseRot), rawDx, rawDy, &dx, &dy);
                     const unsigned char report[4] = {
                         static_cast<unsigned char>(btn & 0x07u),
                         static_cast<unsigned char>(dx),
@@ -483,6 +708,7 @@ class FydetabMacHidInput : public IOHIDDevice {
         FydetabMacHidInput *self = OSDynamicCast(FydetabMacHidInput, owner);
         if (!self) return;
         self->pollUsbInputs();
+        if (self->role == kRolePrimary && self->folioCW) self->pollPointer();
         timer->setTimeoutMS(8);
     }
 
@@ -584,13 +810,15 @@ public:
         registerService();
 
         invertPointerY = pointerFlipYRequested();
+        unsigned cw = 0;
+        folioCW = PE_parse_boot_argn("fy-cw", &cw, sizeof(cw)) && cw == 1;
         // Fydetab Duo 1600x2560 portrait panel sits 90 deg CCW above the magnetic folio keyboard,
         // so default mouseRot=90 aligns touchpad X/Y with the physical screen (override via fydetab-mouse-rot=0|90|180|270).
         unsigned mrot = 90u;
         if (PE_parse_boot_argn("fydetab-mouse-rot", &mrot, sizeof(mrot))) {
             mouseRot = (mrot == 0u || mrot == 90u || mrot == 180u || mrot == 270u) ? static_cast<int>(mrot) : 90;
         } else {
-            mouseRot = 90;
+            mouseRot = folioCW ? -1 : 90;
         }
 
         if (role == kRoleTouchScreen) {

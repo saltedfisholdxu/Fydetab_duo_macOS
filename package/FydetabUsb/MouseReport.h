@@ -230,6 +230,14 @@ inline void rotateMouseDelta(int rot, int8_t rawDx, int8_t rawDy, int8_t *outDx,
 constexpr uint32_t kKbdRingCap = 64;
 constexpr uint32_t kKbdRingMask = kKbdRingCap - 1;
 
+// Match the six-element array in the macOS Report 1 descriptor. Ignore
+// padding, rollover/error sentinels, and usages outside its logical range.
+inline bool kbdHasOrdinaryKey(const uint8_t report[8]) {
+  for (unsigned i = 2; i < 8; ++i)
+    if (report[i] >= 4 && report[i] <= 0x65) return true;
+  return false;
+}
+
 inline bool isKbdAllReleased(const uint8_t report[8]) {
   return report[0] == 0 && report[2] == 0 && report[3] == 0 && report[4] == 0 &&
          report[5] == 0 && report[6] == 0 && report[7] == 0;
